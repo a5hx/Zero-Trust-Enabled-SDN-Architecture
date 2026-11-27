@@ -221,6 +221,9 @@ def check_topology(cfg: dict) -> None:
         return
     ok(f"traffic engineering: mode={te['mode']}, weights load={te['weight_load']} "
        f"trust={te['weight_trust']} latency={te['weight_latency']}")
+    ok("link failure: PortStatus re-points base forwarding and moves live connections"
+       + ("; fast-failover groups on every leaf (data-plane failover)" if te['fast_failover']
+          else "; no fast-failover groups (controller reaction only)"))
     if te['mode'] in ('load', 'trust', 'full') and len(fab.spines) < 3:
         warn(f"mode {te['mode']} with {len(fab.spines)} spines: power-of-two-choices over "
              f"two spines is just 'the better of the two'")

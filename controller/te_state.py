@@ -370,6 +370,17 @@ class TEState:
             link.up = up
             return link
 
+    def set_link_up(self, spine: str, leaf: str, up: bool) -> Optional[FabricLink]:
+        with self._lock:
+            link = self.links.get((spine, leaf))
+            if link is None or link.up == up:
+                return None
+            link.up = up
+            if not up:
+                link.tx_bps = link.rx_bps = link.pending_bps = 0.0
+                link.hot_polls = 0
+            return link
+
     def set_spine_connected(self, dpid: int, connected: bool) -> Optional[SpineState]:
         with self._lock:
             sp = self.spine_by_dpid(dpid)
@@ -410,6 +421,13 @@ class TEState:
             tot = sum(loads)
             sq = sum(x * x for x in loads)
             jain = round(tot * tot / (n * sq), 4) if sq > 0 else None
+            # Jain over the connections TE placed (new inter-leaf connections
+            # per spine in the window). The byte index above also counts
+            # traffic TE does not steer -- controller telemetry and client
+            # reports to cx all cross s0 -- so it reads low on an idle fabric.
+            placed = [fabric_recent.count(name) for name in self.spines]
+            psq = sum(x * x for x in placed)
+            jain_conns = round(sum(placed) ** 2 / (n * psq), 4) if psq > 0 else None
             mlu = max((l.measured_util for l in self.links.values()), default=0.0)
             dms = sorted(self.decision_ms)
             reroutes = [r for r in self.reroutes if t - r[0] <= 60.0]
@@ -426,6 +444,7 @@ class TEState:
                 'conns_local': sum(1 for c in self.conns.values() if c.spine is None),
                 'mlu': round(mlu, 5),
                 'jain': jain,
+                'jain_conns': jain_conns,
                 'paths_in_use': sum(1 for s in spines if s['conns'] > 0),
                 'reroutes_per_min': len(reroutes),
                 'decision_ms_mean': round(sum(dms) / len(dms), 3) if dms else None,

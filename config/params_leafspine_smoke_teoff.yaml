@@ -1,0 +1,213 @@
+# config/params_leafspine_smoke_teoff.yaml -- A/B partner of params_leafspine_smoke.yaml:
+# identical except te.enabled: false (every inter-leaf connection on s0), to
+# measure what traffic engineering costs in routing-decision time.
+#
+# (original header follows)
+# Smoke test for the leaf-spine fabric (docs/sem_min_plan.md Module B, step 1).
+#
+# Same as params_trust_demo.yaml (4 edge servers / 12 IoT devices) but honest:
+# no malicious server and no wrong-key device. It checks that the fabric works,
+# not that attacks are detected:
+#   - pingall is clean (no broadcast storm);
+#   - table 1 holds the proactive per-host rules and no flood action;
+#   - an honest 120 s run completes with normal task success.
+#
+# Every leaf (s1..s4) links to all three spines: s0 (spine 1, cx attaches
+# here), s5 and s6. Traffic engineering (te: below) picks a spine for every
+# inter-leaf connection by link load, switch trust and path latency. Three
+# spines, not two, because that is
+# where erasure coding beats duplication (docs/sem_min_plan.md §5.3): with two,
+# a k=2/n=3 code puts two of every three fragments on one spine, and losing
+# that spine loses the task. The dashboard's coding panel shows both cases.
+
+topology:
+  kind: leafspine        # tree (default) | leafspine
+  num_spines: 3
+  spine_link_mbps: 1000
+  spine_link_delay_ms: 5
+
+# Traffic engineering (controller/te_state.py, controller/path_selector.py).
+# mode: static | ecmp | load | trust | full -- the experiment arms switch it.
+te:
+  enabled: false
+  mode: full
+  weight_load: 0.5         # PathScore = a(1 - util) + b T_switch + c(1 - lat_norm)
+  weight_trust: 0.4
+  weight_latency: 0.1
+  epsilon: 0.05            # exploration, so an unused spine still gets measured
+  util_threshold: 0.8      # a link above this for rebalance_persist polls is rebalanced
+  rebalance: true
+  rebalance_persist: 3
+  move_cooldown_s: 10
+  fast_failover: false     # true: per-leaf OpenFlow fast-failover groups, so a dead
+                           # uplink fails over in the switch before the controller reacts
+
+# Network coding (Module C). Only the codec exists so far: the controller runs
+# it once on a task of preview_task_bytes and the dashboard shows the real
+# sizes (task -> coded fragments -> per spine -> received -> decoded).
+# enabled: true (coded UDP transport) is not built yet; preflight refuses it.
+coding:
+  enabled: false
+  k: 2                       # data fragments per stripe
+  n: 3                       # data + parity fragments per stripe
+  fragment_bytes: 1200       # payload per fragment; one datagram each
+  preview_task_bytes: 24576  # e.g. a small camera frame
+
+trust:
+  alpha: 0.35
+  beta: 0.25
+  gamma: 0.25
+  delta: 0.15
+  lambda_decay: 0.85
+  initial_score: 0.5
+
+  # A node is excluded from routing when EITHER condition holds:
+  isolation_threshold: 0.3   # trust score T falls below this, OR
+  anomaly_gate: 0.5          # smoothed anomaly Ā reaches this (quarantine gate).
+
+  # Graduated response middle band: a node above the quarantine rails but below
+  # full trust is still served, but rate-limited (see controller.rate_limit).
+  rate_limit_trust: 0.5      # trust below this (but >= isolation) -> rate-limited
+  anomaly_warn: 0.25         # anomaly at/above this (but < gate) -> rate-limited
+  #
+  # The anomaly gate is NOT in the original formula. It is required because the
+  # published formula cannot isolate a node that lies about its load but still
+  # serves tasks well: with R̄→1 and B̄→0.96, T floors at
+  #   0.35(1.0) + 0.25(0.96) + 0.25(0.0) - 0.15(1.0) = 0.44
+  # which never crosses the 0.3 threshold, since δ only ever subtracts 0.15.
+  # See tests/test_flow_monitor.py::test_f04_non_degrading_liar_needs_anomaly_gate.
+
+edge_score:
+  w1_trust: 0.50
+  w2_cpu: 0.30
+  w3_latency: 0.20
+  # How the winner is chosen among eligible (non-quarantined) nodes:
+  #   argmax -- winner-take-all n* = argmax EdgeScore(n). Starves healthy nodes:
+  #             the heaviest term (trust) entrenches ~2 nodes and the rest never
+  #             get traffic regardless of how many servers exist.
+  #   p2c    -- power-of-two-choices: sample d_choices eligible nodes at random,
+  #             route to the best of the sample. Quarantine still excludes
+  #             malicious nodes first, so security is unchanged. Fixes starvation.
+  # See docs/LOAD_BALANCING_STARVATION.md.
+  selection: p2c
+  d_choices: 2
+  # ε-exploration layered on top: with this probability a decision ignores the
+  # score and routes to a uniformly random eligible node. Guarantees no healthy
+  # node is ever permanently starved (closes the one gap p2c leaves -- the
+  # strict-worst node under frozen scores). 0.0 disables it.
+  epsilon: 0.05
+  # Pinned, as every recorded-run config is (tests/test_liar_arms.py).
+  cpu_claim: verified
+
+# AI weight optimizer (online UCB1 bandit). It tunes ONLY the edge_score weights
+# above -- never the trust/anomaly gates -- by trying the arms below and keeping
+# whichever maximises reward = success_rate - 0.2*latency - 0.2*load_imbalance,
+# measured per window. Set enabled:false (or delete this block) to pin the fixed
+# weights above. The offline Random Forest half is deferred to the evaluation
+# harness (see docs/AI_OPTIMIZER.md). Each arm is [w1_trust, w2_cpu, w3_latency]
+# and must sum to 1.0 with every weight >= 0.05.
+optimizer:
+  enabled: true
+  algorithm: ucb1
+  window_s: 10.0
+  exploration_c: 1.41
+  reward:
+    latency_penalty: 0.2
+    imbalance_penalty: 0.2
+  arms:
+    - [0.50, 0.30, 0.20]   # balanced (baseline)
+    - [0.70, 0.20, 0.10]   # trust-heavy
+    - [0.34, 0.50, 0.16]   # load-heavy
+    - [0.34, 0.16, 0.50]   # latency-heavy
+    - [0.45, 0.45, 0.10]   # trust + load
+
+simulation:
+  num_edge_nodes: 4
+  num_iot_devices: 12
+  num_malicious: 0
+  duration_s: 120
+
+  # Honest run: no attacker. This config checks the fabric, not detection.
+
+# Device authentication (Sprint 2). The controller admits an IoT device only
+# after a PRESENT-80 challenge-response handshake; a device without the shared
+# 80-bit key (the malicious-IoT case) is denied at admission, before any
+# trust/routing logic sees it.
+#   auth_scheme: present80 | hmac | null
+#   shared_key_hex: 10 bytes (80 bits) for present80
+security:
+  auth_scheme: present80
+  shared_key_hex: "00112233445566778899"
+
+
+blockchain:
+  max_updates_per_block: 10
+  block_commit_timeout_s: 5.0
+
+controller:
+  # Virtual service IP. IoT clients only ever address the VIP; the controller
+  # rewrites the destination to the chosen edge server in the data plane, so
+  # the client never learns which server served it.
+  vip: 10.0.99.1
+  vip_port: 9000
+
+  # Northbound REST API. The controller process binds this on api_host
+  # (0.0.0.0 -- it runs directly in the root namespace, not inside Mininet).
+  # Mininet hosts reach it at CX_IP (simulation/topology.py) via the `cx`
+  # root-namespace routing node, not this address.
+  api_host: 0.0.0.0
+  api_port: 8081
+
+  flow_idle_timeout_s: 10
+  flow_hard_timeout_s: 30
+  monitor_interval_s: 1.0
+
+  # Load-independent Sybil tell: a node claiming to be idle should answer its
+  # /status poll about as fast as the rest of the fleet. One burning CPU to serve
+  # slowly is far slower to reply no matter how little traffic it gets -- the case
+  # p2c routing creates, where the CPU-honesty deviation check can't fire because
+  # the liar never accumulates load. Flags claims-idle (cpu <= idle_claim_threshold)
+  # AND rtt > latency_liar_ratio x fleet MEDIAN AND the absolute gap >=
+  # latency_liar_floor_ms, sustained for latency_liar_persist consecutive polls
+  # (so noisy single polls can't quarantine a healthy node). Median (not min) and
+  # persistence keep it robust to live RTT jitter. Server links are uniform, so a
+  # sustained large RTT gap is CPU, not network. See controller/flow_monitor.py
+  # and docs/LOAD_BALANCING_STARVATION.md.
+  latency_liar_ratio: 3.0
+  latency_liar_floor_ms: 40.0
+  idle_claim_threshold: 0.25
+  latency_liar_persist: 3
+
+  # Graduated response: flows to a mid-band (suspect) edge server are metered
+  # to this rate via an OpenFlow meter. The controller probes each switch for
+  # meter support on connect; if unsupported, it degrades to binary
+  # allow/quarantine and logs it (no crash).
+  rate_limit:
+    enabled: true
+    rate_kbps: 2000      # ~2 Mbps ceiling for a suspect node's inbound flows
+    burst_kb: 200
+
+  # Live visualisation dashboard, served by this same controller process on
+  # api_port above -- open http://localhost:8081/ while the demo runs.
+  # Disabled (or absent) => the controller uses a NullBus and behaves exactly
+  # as it did before the dashboard existed.
+  dashboard:
+    enabled: true
+    # Every event is also appended here, so a run can be replayed into the
+    # dashboard afterwards with no Mininet and no sudo:
+    #   python3 -m dashboard.replay data/events.jsonl
+    record_path: data/events_leafspine_smoke_teoff.jsonl
+
+  # The deck's Sybil detection rule: |claimed_cpu - observed_load| > 0.40.
+  honesty_deviation_threshold: 0.40
+
+agents:
+  node_port: 8000
+  # >=1 Hz. The <3s isolation NFR depends on this: once anomaly_flag is set,
+  # T crosses below the isolation threshold on the very first trust update,
+  # so isolation latency is bounded by the reporting interval.
+  report_interval_s: 1.0
+  task_timeout_s: 2.0
+  # Real work per task (a bounded hash loop), so a node that lies about being
+  # idle genuinely overloads under the traffic its lie attracts.
+  task_work_ms: 40

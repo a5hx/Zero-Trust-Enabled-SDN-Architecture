@@ -16,7 +16,7 @@ import os
 import random
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
@@ -28,7 +28,8 @@ from blockchain.ledger import Ledger
 
 from os_ken.base import app_manager
 from os_ken.controller import ofp_event
-from os_ken.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
+from os_ken.controller.handler import (CONFIG_DISPATCHER, DEAD_DISPATCHER, MAIN_DISPATCHER,
+                                       set_ev_cls)
 from os_ken.lib import hub
 from os_ken.lib.packet import arp, ethernet, ether_types, ipv4, packet, tcp
 from os_ken.ofproto import inet, ofproto_v1_3
@@ -654,8 +655,18 @@ class TrustBalancerApp(app_manager.OSKenApp):
         self.te: Optional[TEState] = TEState(self.fabric, self.te_cfg) if self.te_cfg['enabled'] else None
         self.path_selector: Optional[PathSelector] = PathSelector(self.te) if self.te else None
         if self.te is not None:
-            logger.info("Traffic engineering ON: mode=%s, %d spines",
-                        self.te_cfg['mode'], len(self.te.spines))
+            logger.info("Traffic engineering ON: mode=%s, %d spines%s",
+                        self.te_cfg['mode'], len(self.te.spines),
+                        ', fast-failover groups' if self.te_cfg['fast_failover'] else '')
+        # Fabric port -> (spine, leaf), and which link ends have reported
+        # down (a link is down while either end is), for PortStatus.
+        self._fabric_ports: Dict[Tuple[int, int], Tuple[str, str]] = {}
+        for lk in self.fabric.links:
+            if lk.kind == 'spine_link':
+                sp, lf = self.fabric.switch(lk.a), self.fabric.switch(lk.b)
+                self._fabric_ports[(sp.dpid, lk.port_a)] = (sp.name, lf.name)
+                self._fabric_ports[(lf.dpid, lk.port_b)] = (sp.name, lf.name)
+        self._ports_down: Set[Tuple[int, int]] = set()
         # Kept as an alias of the learning table (empty for PathForwarding).
         self._mac_to_port: Dict[int, Dict[str, int]] = getattr(self.forwarding, 'mac_to_port', {})
         self._cookie_base = 0x5A00000000000000
@@ -855,10 +866,13 @@ class TrustBalancerApp(app_manager.OSKenApp):
         # TABLE_L2 (and, for leaf-spine, the all-ARP punt in TABLE_VIP):
         # owned by the forwarding strategy.
         self.forwarding.on_switch_connect(dp)
-        if self.te is not None:
-            sp = self.te.set_spine_connected(dp.id, True)
-            if sp is not None:
-                self.bus.publish('link_state', kind='spine', spine=sp.name, up=True)
+        if self.fabric.kind != 'tree':
+            sw = self.fabric.switch_by_dpid(dp.id)
+            if sw is not None and sw.role == 'spine':
+                was_down = sw.name in getattr(self.forwarding, 'spines_down', ())
+                first = self.te is not None and not self.te.spines[sw.name].connected
+                if was_down or first:
+                    self._on_spine(sw.name, up=True)
 
         # Graduated response capability probe: ask whether this switch supports
         # OpenFlow meters. The reply (meter_features_handler) records support and
@@ -870,6 +884,88 @@ class TrustBalancerApp(app_manager.OSKenApp):
 
         logger.info("Switch connected: dpid=%016x", dp.id)
         self.bus.publish('switch_up', dpid=dp.id)
+
+    @set_ev_cls(ofp_event.EventOFPPortStatus, MAIN_DISPATCHER)
+    def port_status_handler(self, ev):
+        """A switch port changed. Only fabric (leaf-spine) ports matter: the
+        tree has one path, so there is nothing to fail over to."""
+        msg = ev.msg
+        key = (msg.datapath.id, msg.desc.port_no)
+        link = self._fabric_ports.get(key)
+        if link is None:
+            return
+        ofproto = msg.datapath.ofproto
+        end_down = (msg.reason == ofproto.OFPPR_DELETE
+                    or bool(msg.desc.state & ofproto.OFPPS_LINK_DOWN)
+                    or bool(msg.desc.config & ofproto.OFPPC_PORT_DOWN))
+        before = self._link_is_down(link)
+        if end_down:
+            self._ports_down.add(key)
+        else:
+            self._ports_down.discard(key)
+        after = self._link_is_down(link)
+        if before != after:
+            self._on_fabric_link(link[0], link[1], up=not after,
+                                 detected_by=f'PortStatus dpid={key[0]} port={key[1]}')
+
+    def _link_is_down(self, link: Tuple[str, str]) -> bool:
+        return any(k in self._ports_down for k, v in self._fabric_ports.items() if v == link)
+
+    def _on_fabric_link(self, spine: str, leaf: str, up: bool, detected_by: str) -> None:
+        """React to a leaf-spine link changing state: re-point table-1 base
+        forwarding around it, then (TE) move every live connection riding it.
+        `react_ms` is controller time from the event to the last rule sent."""
+        t0 = time.monotonic()
+        rules = self.forwarding.on_link_state(self._datapaths, spine, leaf, up)
+        moved = stranded = 0
+        if self.te is not None:
+            link = self.te.set_link_up(spine, leaf, up)
+            if link is not None and not up:
+                for conn in self.te.conns_on_link(link):
+                    alt = self.path_selector.best_alternative(conn, exclude=spine)
+                    if alt is not None and self._resteer(conn, alt, f'link {spine}-{leaf} down'):
+                        moved += 1
+                    else:
+                        stranded += 1
+        react_ms = round((time.monotonic() - t0) * 1000.0, 3)
+        logger.warning("Fabric link %s-%s %s (%s): %d table-1 rule(s) rewritten, "
+                       "%d connection(s) moved, %d stranded, %.2f ms",
+                       spine, leaf, 'UP' if up else 'DOWN', detected_by,
+                       len(rules), moved, stranded, react_ms)
+        self.bus.publish('link_state', kind='link', spine=spine, leaf=leaf, up=up,
+                         detected_by=detected_by, rules_changed=len(rules),
+                         moved=moved, stranded=stranded, react_ms=react_ms,
+                         cx_reachable=self.forwarding.cx_reachable(leaf))
+
+    @set_ev_cls(ofp_event.EventOFPStateChange, [MAIN_DISPATCHER, DEAD_DISPATCHER])
+    def state_change_handler(self, ev):
+        """A switch's control channel died. On leaf-spine, a spine that goes
+        is routed around (base forwarding and, with TE, its connections); the
+        tree keeps its old behaviour (one path, nothing to do)."""
+        dp = ev.datapath
+        if ev.state != DEAD_DISPATCHER or dp.id is None or self.fabric.kind == 'tree':
+            return
+        if self._datapaths.get(dp.id) is not dp:
+            return
+        del self._datapaths[dp.id]
+        sw = self.fabric.switch_by_dpid(dp.id)
+        logger.warning("Switch disconnected: dpid=%016x (%s)", dp.id, sw.name if sw else '?')
+        self.bus.publish('switch_down', dpid=dp.id, switch=sw.name if sw else None)
+        if sw is not None and sw.role == 'spine':
+            self._on_spine(sw.name, up=False)
+
+    def _on_spine(self, spine: str, up: bool) -> None:
+        t0 = time.monotonic()
+        rules = self.forwarding.on_spine_state(self._datapaths, spine, up)
+        moved = 0
+        if self.te is not None:
+            dpid = self.fabric.switch(spine).dpid
+            self.te.set_spine_connected(dpid, up)
+            if not up:
+                moved = self._resteer_off(spine, f'spine {spine} disconnected')
+        self.bus.publish('link_state', kind='spine', spine=spine, up=up,
+                         rules_changed=len(rules), moved=moved,
+                         react_ms=round((time.monotonic() - t0) * 1000.0, 3))
 
     @set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
     def flow_stats_reply_handler(self, ev):
@@ -1388,7 +1484,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
         if spine_port is not None:
             self._install_output(
                 dp, self.TABLE_VIP, priority, forward_match,
-                forward_actions + [parser.OFPActionOutput(spine_port)],
+                forward_actions + [self._spine_action(dp, spine)],
                 cookie=cookie, idle_timeout=idle_timeout,
                 hard_timeout=hard_timeout, meter_id=meter_id,
             )
@@ -1581,6 +1677,14 @@ class TrustBalancerApp(app_manager.OSKenApp):
             return None
         return self._datapaths.get(self.fabric.switch(leaf).dpid)
 
+    def _spine_action(self, dp, spine: str):
+        """Output toward `spine` from a leaf: the fast-failover group that
+        prefers it (te.fast_failover), else the plain uplink port."""
+        parser = dp.ofproto_parser
+        if self.te_cfg['fast_failover']:
+            return parser.OFPActionGroup(self.forwarding.group_id(spine))
+        return parser.OFPActionOutput(self._spine_port(dp.id, spine))
+
     def _spine_port(self, dpid: int, spine: str) -> Optional[int]:
         sw = self.fabric.switch_by_dpid(dpid)
         if sw is None or sw.role != 'leaf':
@@ -1629,7 +1733,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
         self._install_output(
             sdp, self.TABLE_VIP, priority,
             self._reverse_pin_match(parser, client_ip, client_port, node_id),
-            [parser.OFPActionOutput(port)],
+            [self._spine_action(sdp, spine)],
             cookie=self.PATH_CONN_COOKIE_BASE | srv_index(node_id),
             idle_timeout=idle_timeout, hard_timeout=hard_timeout, command=command,
         )
@@ -1655,7 +1759,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             parser.OFPActionSetField(eth_dst=self.inventory.server_mac(node_id)),
             parser.OFPActionSetField(ipv4_dst=self.inventory.server_ip(node_id)),
             parser.OFPActionSetField(tcp_dst=self.node_port),
-            parser.OFPActionOutput(self._spine_port(cdp.id, new_spine)),
+            self._spine_action(cdp, new_spine),
         ]
         ofproto = cdp.ofproto
         self._install_output(cdp, self.TABLE_VIP, priority, forward_match, actions,

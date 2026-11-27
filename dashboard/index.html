@@ -670,6 +670,7 @@ const S = {
   connSpine: new Map(),// 'client_ip:port' -> spine the connection rides (`path` events)
   te: null,           // latest `te_snapshot` (per-spine / per-link fabric state)
   linkDown: new Set(),// 'spine|leaf' links reported down (`link_state`)
+  spineDown: new Set(),// spines whose controller connection is gone
   optimizer: null,    // {weights:[w1,w2,w3], arms:[...], lastReward, outcomes}
   weights: null,      // live EdgeScore weights {w1_trust,w2_cpu,w3_latency}
   dropped: {},        // node -> cumulative dropped packets (from drop rules)
@@ -1938,12 +1939,20 @@ function log(ev) {
       desc = `${ev.client_ip}:${ev.client_port} → ${esc(ev.node)} moved from spine <b>${esc(ev.from_spine)}</b> `
            + `to <b>${esc(ev.to_spine)}</b> — ${esc(ev.reason)} (rules rewritten in ${ev.install_ms} ms)`;
       break;
-    case 'link_state':
-      desc = ev.kind === 'spine'
+    case 'link_state': {
+      const what = ev.kind === 'spine'
         ? `spine <b>${esc(ev.spine)}</b> ${ev.up ? 'connected' : 'DISCONNECTED'}`
-        : `link <b>${esc(ev.spine)}–${esc(ev.leaf)}</b> ${ev.up ? 'up' : 'DOWN'}`
-          + (ev.moved != null ? ` — ${ev.moved} connection(s) moved` : '');
+        : `link <b>${esc(ev.spine)}–${esc(ev.leaf)}</b> ${ev.up ? 'up' : 'DOWN'}`;
+      const did = [];
+      if (ev.rules_changed) did.push(`${ev.rules_changed} forwarding rule(s) re-pointed`);
+      if (ev.moved) did.push(`${ev.moved} live connection(s) moved`);
+      if (ev.stranded) did.push(`<span style="color:var(--bad)">${ev.stranded} with no other path</span>`);
+      desc = what + (did.length ? ' — ' + did.join(', ') : '')
+           + (ev.react_ms != null && did.length ? ` in ${ev.react_ms} ms` : '')
+           + (ev.cx_reachable === false ? ` — <span style="color:var(--bad)">${esc(ev.leaf)} cannot reach the controller (cx is on s0 only)</span>` : '');
       break;
+    }
+    case 'switch_down': desc = `switch <b>${esc(ev.switch || ev.dpid)}</b> lost its controller connection`; break;
     case 'reroute':
       desc = `${ev.client_ip}:${ev.client_port} re-steered <b>${ev.from_node}</b> → `
            + `<b>${ev.to_node}</b> (${ev.resteer_ms} ms after collapse)`;
@@ -2084,6 +2093,7 @@ function resetForTopology(graph, ts) {
   S.connSpine = new Map();
   S.te = null;
   S.linkDown = new Set();
+  S.spineDown = new Set();
   drawTopology();
   renderNodeStructure();
   renderTrust();
@@ -2155,6 +2165,12 @@ function handle(ev) {
     case 'switch_up':
       S.seenSwitches.add(ev.dpid);
       paintNodes();
+      break;
+
+    case 'switch_down':
+      S.seenSwitches.delete(ev.dpid);
+      paintNodes();
+      scheduleFabricRender();
       break;
 
     // Blocks arrive every max_updates_per_block-th report -- a few per second
@@ -2232,6 +2248,8 @@ function handle(ev) {
       if (ev.kind === 'link') {
         const k = `${ev.spine}|${ev.leaf}`;
         if (ev.up) S.linkDown.delete(k); else S.linkDown.add(k);
+      } else if (ev.kind === 'spine') {
+        if (ev.up) S.spineDown.delete(ev.spine); else S.spineDown.add(ev.spine);
       }
       scheduleFabricRender();
       break;
@@ -3639,7 +3657,7 @@ function renderFabricLoad() {
     const sl = snapLink[`${l.a}|${l.b}`];
     const bps = sl ? sl.tx_bps + sl.rx_bps : fabricLinkBps(l);
     const util = sl ? sl.util : null;
-    const down = S.linkDown.has(`${l.a}|${l.b}`) || (sl && sl.up === false);
+    const down = S.linkDown.has(`${l.a}|${l.b}`) || S.spineDown.has(l.a) || (sl && sl.up === false);
     return { l, bps, util, down };
   });
   const max = Math.max(1, ...rows.map(r => r.bps || 0));
@@ -3692,7 +3710,8 @@ function renderFabricLoad() {
         <div style="font-size:15px;font-weight:600;font-variant-numeric:tabular-nums">${v}</div></div>`;
     metrics = `<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">
       ${tile('MLU', pct(snap.mlu), 'Maximum link utilisation: the busiest fabric link, per direction, as a share of its configured capacity')}
-      ${tile('Jain fairness', snap.jain == null ? '—' : snap.jain.toFixed(3), 'Jain index of load across spines: 1.0 = perfectly even, 1/n = all on one spine')}
+      ${tile('Jain · connections', snap.jain_conns == null ? '—' : snap.jain_conns.toFixed(3), 'Jain index of the inter-leaf connections TE placed on each spine (last 30 s): 1.0 = perfectly even, 1/n = all on one spine')}
+      ${tile('Jain · bytes', snap.jain == null ? '—' : snap.jain.toFixed(3), 'Jain index of measured bytes per spine. Includes traffic TE does not steer (controller telemetry and client reports cross s0), so it reads low on a lightly loaded fabric')}
       ${tile('paths in use', `${snap.paths_in_use} / ${te.spines.length}`, 'Spines carrying at least one live connection')}
       ${tile('live connections', `${snap.conns}`, `${snap.conns_local} of them same-leaf (no spine needed)`)}
       ${tile('reroutes / min', `${snap.reroutes_per_min}`, 'Live connections moved between spines in the last minute (congestion, failure or quarantine)')}

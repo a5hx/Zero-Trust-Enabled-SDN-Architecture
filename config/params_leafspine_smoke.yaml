@@ -35,6 +35,8 @@ te:
   rebalance: true
   rebalance_persist: 3
   move_cooldown_s: 10
+  fast_failover: false     # true: per-leaf OpenFlow fast-failover groups, so a dead
+                           # uplink fails over in the switch before the controller reacts
 
 # Network coding (Module C). Only the codec exists so far: the controller runs
 # it once on a task of preview_task_bytes and the dashboard shows the real

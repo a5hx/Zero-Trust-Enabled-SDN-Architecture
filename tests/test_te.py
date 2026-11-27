@@ -311,3 +311,182 @@ def test_tree_configs_have_no_te(tmp_path, monkeypatch):
     from controller.trust_balancer import TrustBalancerApp
     a = TrustBalancerApp()
     assert a.te is None and a._choose_path(iot_ip(1), 1, 'srv2') is None
+
+
+# ------------------------------------------------- phase 3: failures ---- #
+from controller.forwarding import PathForwarding, PRIO_HOST
+from controller.pipeline import TABLE_L2
+from simulation.addressing import CX_MAC
+from os_ken.controller.handler import DEAD_DISPATCHER
+
+
+def _pf(ff=False):
+    cfg = _cfg()
+    sent = []
+    pf = PathForwarding(lambda dp, m: sent.append((dp.id, m)), build_fabric(cfg), fast_failover=ff)
+    dps = {sw.dpid: _dp(sw.dpid) for sw in pf.fabric.switches}
+    for dp in dps.values():
+        pf.on_switch_connect(dp)
+    sent.clear()
+    return pf, dps, sent
+
+
+def _host_mac(pf, name):
+    return next(h.mac for h in pf.fabric.hosts if h.name == name)
+
+
+def test_base_forwarding_routes_around_a_down_link():
+    pf, dps, sent = _pf()
+    srv3 = _host_mac(pf, 'srv3')
+    assert pf.out_port('s1', srv3) == pf.fabric.port_toward('s1', 's0')
+    # The far side of s0 fails: s1 must stop sending srv3's traffic into s0.
+    changed = pf.on_link_state(dps, 's0', 's3', up=False)
+    assert pf.out_port('s1', srv3) == pf.fabric.port_toward('s1', 's5')
+    assert pf.out_port('s3', _host_mac(pf, 'srv1')) == pf.fabric.port_toward('s3', 's5')
+    mods = [m for _, m in sent]
+    assert mods and all(m.command == OFP.OFPFC_MODIFY_STRICT and m.table_id == TABLE_L2
+                        and m.priority == PRIO_HOST for m in mods)
+    assert len(mods) == len(changed)
+    # Leaves not involved with s3 keep s0 for each other.
+    assert pf.out_port('s1', _host_mac(pf, 'srv2')) == pf.fabric.port_toward('s1', 's0')
+    # Idempotent; and the link coming back restores s0.
+    sent.clear()
+    assert pf.reconcile(dps) == [] and sent == []
+    pf.on_link_state(dps, 's0', 's3', up=True)
+    assert pf.out_port('s1', srv3) == pf.fabric.port_toward('s1', 's0')
+
+
+def test_cx_shares_fate_with_s0():
+    pf, dps, _ = _pf()
+    pf.on_link_state(dps, 's0', 's2', up=False)
+    assert not pf.cx_reachable('s2') and pf.cx_reachable('s1')
+    assert pf.out_port('s2', CX_MAC) == pf.fabric.port_toward('s2', 's0')
+
+
+def test_spine_disconnect_moves_everything_off_it():
+    pf, dps, _ = _pf()
+    pf.on_spine_state(dps, 's0', up=False)
+    for leaf in pf.fabric.leaves:
+        for h in pf.fabric.hosts:
+            if h.leaf != leaf.name:
+                assert pf.out_port(leaf.name, h.mac) != pf.fabric.port_toward(leaf.name, 's0')
+
+
+def test_fast_failover_groups():
+    sent = []
+    pf = PathForwarding(lambda dp, m: sent.append(m), build_fabric(_cfg()), fast_failover=True)
+    pf.on_switch_connect(_dp(2))                                   # leaf s1
+    groups = [m for m in sent if isinstance(m, ofproto_v1_3_parser.OFPGroupMod)]
+    assert groups[0].command == OFP.OFPGC_DELETE
+    adds = groups[1:]
+    assert [g.group_id for g in adds] == [1, 2, 3]
+    for g, sp in zip(adds, ('s0', 's5', 's6')):
+        assert g.type == OFP.OFPGT_FF
+        ports = [b.watch_port for b in g.buckets]
+        assert ports[0] == pf.fabric.port_toward('s1', sp) and sorted(ports) == [2, 3, 4]
+        assert all([a.port for a in b.actions] == [b.watch_port] for b in g.buckets)
+    rule = next(m for m in sent if isinstance(m, ofproto_v1_3_parser.OFPFlowMod)
+                and dict(m.match.items()).get('eth_dst') == _host_mac(pf, 'srv3'))
+    (act,) = rule.instructions[0].actions
+    assert isinstance(act, ofproto_v1_3_parser.OFPActionGroup) and act.group_id == 1
+    # Spines get no groups.
+    sent.clear()
+    pf.on_switch_connect(_dp(1))
+    assert not any(isinstance(m, ofproto_v1_3_parser.OFPGroupMod) for m in sent)
+
+
+def _port_status(app, dpid, port, down):
+    dp = app._datapaths[dpid]
+    desc = ofproto_v1_3_parser.OFPPort(
+        port_no=port, hw_addr='00:00:00:00:00:01', name=b'x', config=0,
+        state=OFP.OFPPS_LINK_DOWN if down else 0, curr=0, advertised=0, supported=0,
+        peer=0, curr_speed=0, max_speed=0)
+    ev = mock.Mock()
+    ev.msg = ofproto_v1_3_parser.OFPPortStatus(dp, OFP.OFPPR_MODIFY, desc)
+    app.port_status_handler(ev)
+
+
+def _connect_all(app):
+    for dp in app._datapaths.values():
+        app.forwarding.on_switch_connect(dp)
+        dp.send_msg.reset_mock()
+
+
+def test_link_down_moves_its_connections_and_publishes(app):
+    _connect_all(app)
+    seen = []
+    app.bus = mock.Mock(publish=lambda t, **f: seen.append((t, f)))
+    for p in range(4):
+        app.te.open(iot_ip(1), 44000 + p, 'srv3', 's5')
+    app.te.open(iot_ip(2), 45000, 'srv4', 's5')                   # s2->s4: unaffected
+    link = app.te.links[('s5', 's3')]
+    _port_status(app, link.leaf_dpid, link.leaf_port, down=True)
+    assert link.up is False
+    assert not [c for c in app.te.conns_on('s5') if 's3' in (c.client_leaf, c.server_leaf)]
+    assert app.te.conns[(iot_ip(2), 45000)].spine == 's5'
+    (ls,) = [f for t, f in seen if t == 'link_state']
+    assert (ls['spine'], ls['leaf'], ls['up'], ls['moved'], ls['stranded']) == ('s5', 's3', False, 4, 0)
+    assert ls['react_ms'] >= 0 and ls['cx_reachable'] is True
+    # The other end reporting down too changes nothing more.
+    seen.clear()
+    _port_status(app, link.spine_dpid, link.spine_port, down=True)
+    assert not [t for t, _ in seen if t == 'link_state']
+    # Up only once both ends are up.
+    _port_status(app, link.leaf_dpid, link.leaf_port, down=False)
+    assert link.up is False
+    _port_status(app, link.spine_dpid, link.spine_port, down=False)
+    assert link.up is True
+    assert app.path_selector.candidates('s1', 's3') == ['s0', 's5', 's6']
+
+
+def test_new_connections_avoid_a_down_link(app):
+    _connect_all(app)
+    link = app.te.links[('s6', 's1')]
+    _port_status(app, link.leaf_dpid, link.leaf_port, down=True)
+    picks = {app._choose_path(iot_ip(1), 46000 + p, 'srv3').spine for p in range(100)}
+    assert 's6' not in picks
+
+
+def test_spine_disconnect(app):
+    _connect_all(app)
+    for p in range(3):
+        app.te.open(iot_ip(1), 47000 + p, 'srv3', 's6')
+    ev = mock.Mock(datapath=app._datapaths[7], state=DEAD_DISPATCHER)   # s6 = dpid 7
+    app.state_change_handler(ev)
+    assert 7 not in app._datapaths
+    assert not app.te.spines['s6'].connected and not app.te.conns_on('s6')
+    assert 's6' in app.forwarding.spines_down
+
+
+def test_tree_ignores_port_status_and_disconnects(tmp_path, monkeypatch):
+    cfg = yaml.safe_load(Path('config/params_trust_demo.yaml').read_text())
+    cfg['controller']['dashboard'] = {'enabled': False}
+    p = tmp_path / 'p.yaml'
+    p.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setenv('ZTSDN_CONFIG', str(p))
+    from controller.trust_balancer import TrustBalancerApp
+    a = TrustBalancerApp()
+    a._datapaths = {1: _dp(1), 2: _dp(2)}
+    assert a._fabric_ports == {}
+    _port_status(a, 1, 2, down=True)
+    a.state_change_handler(mock.Mock(datapath=a._datapaths[1], state=DEAD_DISPATCHER))
+    assert 1 in a._datapaths and a._datapaths[1].send_msg.call_count == 0
+
+
+def test_fast_failover_pins_use_the_group(tmp_path, monkeypatch):
+    cfg = yaml.safe_load(Path('config/params_leafspine_smoke.yaml').read_text())
+    cfg['controller']['dashboard'] = {'enabled': False}
+    cfg['te']['fast_failover'] = True
+    p = tmp_path / 'p.yaml'
+    p.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setenv('ZTSDN_CONFIG', str(p))
+    from controller.trust_balancer import TrustBalancerApp
+    a = TrustBalancerApp()
+    a._datapaths = {sw.dpid: _dp(sw.dpid) for sw in a.fabric.switches}
+    a._install_vip_pair(a._datapaths[2], iot_ip(1), 48000, 'srv3', spine='s5')
+    fwd = next(m for m in _mods(a._datapaths[2]) if dict(m.match.items()).get('tcp_src') == 48000)
+    (pin,) = _mods(a._datapaths[4])
+    for mod in (fwd, pin):
+        acts = [x for i in mod.instructions for x in getattr(i, 'actions', [])]
+        assert isinstance(acts[-1], ofproto_v1_3_parser.OFPActionGroup)
+        assert acts[-1].group_id == a.forwarding.group_id('s5') == 2
