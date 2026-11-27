@@ -407,6 +407,44 @@
           margin: -2px 0 10px; font-size: 11px; color: var(--muted); }
   .raft b { color: var(--text); font-weight: 600; }
 
+  /* ---------- leaf-spine fabric + network coding ---------- */
+  .fabricLoad { fill: var(--muted); font-size: 9px; text-anchor: middle; paint-order: stroke;
+                stroke: var(--bg); stroke-width: 3px; }
+  .rowLabel { fill: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .6px; }
+  .nc { font-size: 12px; }
+  .nc .scen { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .nc .scen button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+                     border-radius: 999px; padding: 3px 10px; font-size: 11px; cursor: pointer; }
+  .nc .scen button.on { border-color: var(--accent); color: var(--accent); }
+  .nc .stage { display: grid; grid-template-columns: 150px 1fr 150px; gap: 8px; align-items: center;
+               margin: 6px 0; }
+  .nc .stage .lbl { color: var(--muted); font-size: 11px; }
+  .nc .stage .lbl b { color: var(--text); display: block; font-size: 12px; }
+  .nc .bar { height: 18px; border-radius: 3px; display: flex; overflow: hidden; background: #21262d; }
+  .nc .bar span { height: 100%; }
+  .nc .val { font-variant-numeric: tabular-nums; text-align: right; font-size: 11px; }
+  .nc .arrow { color: var(--muted); text-align: center; font-size: 11px; margin: -2px 0; }
+  .nc .seg-data { background: var(--accent); }
+  .nc .seg-par { background: var(--vip); }
+  .nc .seg-hdr { background: var(--warn); }
+  .nc .seg-wire { background: #6e7681; }
+  .nc .seg-task { background: var(--good); }
+  .nc .seg-lost { background: repeating-linear-gradient(45deg, #2d1214 0 6px, #3a1a1d 6px 12px); }
+  .nc .frags { display: flex; gap: 4px; flex-wrap: wrap; }
+  .nc .frag { border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; font-size: 10px;
+              background: var(--panel-2); }
+  .nc .frag.d { border-color: var(--accent); }
+  .nc .frag.p { border-color: var(--vip); }
+  .nc .frag.x { opacity: .35; text-decoration: line-through; }
+  .nc .anat { display: flex; height: 22px; border-radius: 3px; overflow: hidden; font-size: 9px;
+              margin: 4px 0 2px; }
+  .nc .anat span { display: flex; align-items: center; justify-content: center; color: #0d1117;
+                   white-space: nowrap; overflow: hidden; }
+  .nc .ok { color: var(--good); font-weight: 600; }
+  .nc .fail { color: var(--bad); font-weight: 600; }
+  .nc h3 { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px;
+           font-weight: 500; margin: 14px 0 6px; }
+
   /* Link across to the generated offline report. */
   a.pagelink {
     color: var(--muted); text-decoration: none; font-size: 12px;
@@ -444,7 +482,22 @@
         <span><span class="sw" style="background:var(--bad)"></span><b>quarantined</b> — VIP rules deleted</span>
         <span><span class="sw" style="background:var(--accent)"></span><b>request</b> → server</span>
         <span><span class="sw" style="background:var(--vip)"></span><b>reply</b> → client</span>
+        <span id="fabricLegend" style="display:none"><span class="sw" style="background:var(--accent)"></span><b>spine link</b> — width = measured load (port counters), label = Mb/s</span>
       </div>
+    </div>
+
+    <div class="panel" id="tePanel" style="display:none">
+      <h2>Traffic engineering — leaf-spine fabric
+        <span class="note">— load per spine from OFPPortStats; capacity is the configured link rate</span>
+      </h2>
+      <div class="body" id="te"></div>
+    </div>
+
+    <div class="panel" id="ncPanel" style="display:none">
+      <h2>Network coding — packet sizes
+        <span class="note" id="ncNote"></span>
+      </h2>
+      <div class="body nc" id="nc"></div>
     </div>
 
     <div class="panel">
@@ -613,6 +666,10 @@ const S = {
   spawnAcc: new Map(),// path key -> fractional dot accumulator
   paths: new Map(),   // path key -> {pts, pps, node, client, dir}
   portLoad: {},       // dpid -> summed total_bps from `port_stats`
+  portBps: {},        // dpid -> {port -> total_bps}, for per-link fabric load
+  connSpine: new Map(),// 'client_ip:port' -> spine the connection rides (`path` events)
+  te: null,           // latest `te_snapshot` (per-spine / per-link fabric state)
+  linkDown: new Set(),// 'spine|leaf' links reported down (`link_state`)
   optimizer: null,    // {weights:[w1,w2,w3], arms:[...], lastReward, outcomes}
   weights: null,      // live EdgeScore weights {w1_trust,w2_cpu,w3_latency}
   dropped: {},        // node -> cumulative dropped packets (from drop rules)
@@ -910,6 +967,7 @@ const SRV_RE = /ipv4_src=(10\.0\.1\.\d+)/;
 const X_IOT = 70, X_SW = 340, X_CORE = 560, X_SRV = 790;
 
 function layout(topo) {
+  if (topo.te) return layoutLeafSpine(topo);
   const pos = {};
   const iots = topo.nodes.filter(n => n.kind === 'iot');
   const sws  = topo.nodes.filter(n => n.kind === 'edge_switch');
@@ -930,19 +988,64 @@ function layout(topo) {
     pos[n.id] = { x: X_SRV, y: pos['s' + (i + 1)] ? pos['s' + (i + 1)].y : 280 };
   });
 
-  pos['s0'] = { x: X_CORE, y: 290 };
+  // Tree: s0 alone in the core column. Leaf-spine: every spine (role 'spine')
+  // shares that column, spread vertically.
+  const cores = topo.nodes.filter(n => n.kind === 'core_switch');
+  if (cores.length <= 1) {
+    pos['s0'] = { x: X_CORE, y: 290 };
+  } else {
+    const cGap = 300 / (cores.length - 1);
+    cores.forEach((n, i) => { pos[n.id] = { x: X_CORE, y: 140 + i * cGap }; });
+  }
+  return pos;
+}
+
+// Leaf-spine: spines on top, leaves below them, each leaf's server beside it
+// and its IoT devices underneath. Every leaf-spine link is one line from the
+// leaf row up to the spine row, so the multiple paths are obvious, and no
+// device link crosses a server.
+const LS_Y = { spine: 70, leaf: 250, server: 330, iot: 455 };
+function layoutLeafSpine(topo) {
+  const pos = {};
+  const spines = topo.nodes.filter(n => n.kind === 'core_switch');
+  const leaves = topo.nodes.filter(n => n.kind === 'edge_switch');
+  const W = 1000, ML = 135, MR = 110;
+  const spread = (arr, y, x0, x1) => arr.forEach((n, i) => {
+    pos[n.id] = { x: arr.length > 1 ? x0 + i * (x1 - x0) / (arr.length - 1) : (x0 + x1) / 2, y };
+  });
+  // Spines sit over the middle so their links fan out to every leaf.
+  spread(spines, LS_Y.spine, W * 0.25, W * 0.75);
+  spread(leaves, LS_Y.leaf, ML, W - MR);
+  const leafOf = {};
+  for (const l of topo.links) if (l.kind === 'iot_link') leafOf[l.a] = l.b;
+  const slot = leaves.length > 1 ? (W - ML - MR) / (leaves.length - 1) : 300;
+  for (const lf of leaves) {
+    const x = pos[lf.id].x;
+    pos['srv' + lf.id.slice(1)] = { x: x + Math.min(70, slot * 0.4), y: LS_Y.server };
+    const devs = topo.nodes.filter(n => n.kind === 'iot' && leafOf[n.id] === lf.id);
+    const w = Math.min(slot * 0.75, (devs.length - 1) * 30);
+    devs.forEach((n, i) => {
+      // Labels alternate between two rows once a leaf has more than three
+      // devices, or neighbouring names overlap.
+      pos[n.id] = { x: devs.length > 1 ? x - w / 2 - 20 + i * w / (devs.length - 1) : x - 20,
+                    y: LS_Y.iot, labelDy: devs.length > 3 && i % 2 ? 31 : 20 };
+    });
+  }
   return pos;
 }
 
 // The real forwarding path a packet takes. iot_j sits on some edge switch; if
 // the chosen server hangs off that same switch the packet never touches the
 // core, otherwise it hairpins s_client -> s0 -> s_server.
-function pathFor(iotId, srvId) {
+function pathFor(iotId, srvId, spine) {
   const cs = clientSwitch(iotId), ss = 's' + srvId.replace('srv', '');
   if (!cs || !S.pos[cs] || !S.pos[ss]) return null;
+  // Leaf-spine: path selection is not built yet, so every inter-leaf
+  // connection crosses the default spine the controller reports.
+  const via = spine || (S.topo && S.topo.te && S.topo.te.default_spine) || 's0';
   const ids = cs === ss
     ? [iotId, cs, srvId]
-    : [iotId, cs, 's0', ss, srvId];
+    : [iotId, cs, via, ss, srvId];
   const pts = ids.map(id => S.pos[id]);
   return pts.every(Boolean) ? pts : null;
 }
@@ -963,6 +1066,15 @@ function drawTopology() {
   gLinks = el('g'); gNodes = el('g'); gDots = el('g'); gPulse = el('g');
   svg.append(gLinks, gNodes, gDots, gPulse);
 
+  const ls = !!S.topo.te;
+  if (ls) {
+    for (const [txt, y] of [['spines', LS_Y.spine], ['leaves', LS_Y.leaf],
+                            ['servers', LS_Y.server], ['IoT devices', LS_Y.iot]]) {
+      const t = el('text', { x: 8, y: y + 4, class: 'rowLabel' });
+      t.textContent = txt;
+      gLinks.append(t);
+    }
+  }
   for (const l of S.topo.links) {
     const a = S.pos[l.a], b = S.pos[l.b];
     if (!a || !b) continue;
@@ -970,7 +1082,19 @@ function drawTopology() {
       x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: 'link',
       'data-a': l.a, 'data-b': l.b,
     });
+    if (l.kind === 'spine_link') line.setAttribute('data-fabric', '1');
     gLinks.append(line);
+  }
+  // Per-link load labels on the fabric links, placed near the leaf end so the
+  // fan of links into one spine stays readable. Filled by renderFabricLoad().
+  if (ls) {
+    for (const l of S.topo.links.filter(l => l.kind === 'spine_link')) {
+      const a = S.pos[l.a], b = S.pos[l.b];
+      if (!a || !b) continue;
+      const t = el('text', { x: a.x + (b.x - a.x) * 0.72, y: a.y + (b.y - a.y) * 0.72,
+                             class: 'fabricLoad', 'data-load': l.a + '|' + l.b });
+      gLinks.append(t);
+    }
   }
 
   for (const n of S.topo.nodes) {
@@ -980,8 +1104,11 @@ function drawTopology() {
 
     if (n.kind === 'iot') {
       g.append(el('circle', { cx: p.x, cy: p.y, r: 7, class: 'iotDot' }));
-      const t = el('text', { x: p.x - 14, y: p.y + 3.5, class: 'nodeLabel' });
-      t.setAttribute('text-anchor', 'end');
+      const t = ls
+        ? el('text', { x: p.x, y: p.y + (p.labelDy || 20), class: 'nodeLabel' })
+        : el('text', { x: p.x - 14, y: p.y + 3.5, class: 'nodeLabel' });
+      if (ls) t.setAttribute('font-size', '9');
+      t.setAttribute('text-anchor', ls ? 'middle' : 'end');
       t.textContent = n.label;
       g.append(t);
     } else if (n.kind === 'server') {
@@ -996,6 +1123,11 @@ function drawTopology() {
       g.append(t, s);
     } else {
       const w = n.kind === 'core_switch' ? 62 : 48;
+      if (n.role === 'spine') {
+        const tag = el('text', { x: p.x, y: p.y - 21, class: 'pps', 'text-anchor': 'middle' });
+        tag.textContent = n.id === (S.topo.te && S.topo.te.default_spine) ? 'default path · cx' : 'spine';
+        g.append(tag);
+      }
       g.append(el('rect', {
         x: p.x - w / 2, y: p.y - 15, width: w, height: 30, class: 'switchBox',
       }));
@@ -1074,29 +1206,34 @@ function rebuildPaths(flows) {
   for (const f of flows) {
     if (!f.is_vip || !f.node || f.pps <= 0) continue;
 
-    let iotId = null, dir = 'fwd';
+    let iotId = null, dir = 'fwd', conn = null;
     const fwd = VIP_RE.exec(f.match);
     const rev = SRV_RE.exec(f.match);
 
     if (fwd && fwd[1].startsWith('10.0.0.')) {
       iotId = 'iot' + parseInt(fwd[1].split('.')[3], 10);
+      conn = `${fwd[1]}:${fwd[2]}`;
     } else if (rev) {
       dir = 'rev';
       const m = /ipv4_dst=(10\.0\.0\.\d+)/.exec(f.match);
       if (m) iotId = 'iot' + parseInt(m[1].split('.')[3], 10);
+      const pm = /ipv4_dst=(10\.0\.0\.\d+).*tcp_dst=(\d+)/.exec(f.match);
+      if (pm) conn = `${pm[1]}:${pm[2]}`;
     }
     if (!iotId) continue;
     if (S.quarantined.has(f.node)) continue;   // rules are gone; show nothing
 
-    const pts = pathFor(iotId, f.node);
+    // Leaf-spine with TE: the connection's own spine, from its `path` event.
+    const spine = conn ? S.connSpine.get(conn) : undefined;
+    const pts = pathFor(iotId, f.node, spine);
     if (!pts) continue;
 
-    const key = `${iotId}|${f.node}|${dir}`;
+    const key = `${iotId}|${f.node}|${dir}|${spine || ''}`;
     const prev = paths.get(key);
     paths.set(key, {
       pts: dir === 'rev' ? [...pts].reverse() : pts,
       pps: (prev ? prev.pps : 0) + f.pps,
-      node: f.node, client: iotId, dir,
+      node: f.node, client: iotId, dir, spine,
     });
   }
   S.paths = paths;
@@ -1133,9 +1270,10 @@ function hopIds(p) {
   const ss = 's' + p.node.replace('srv', '');
   const cs = clientSwitch(p.client);
   if (!cs) return [];
+  const via = p.spine || (S.topo && S.topo.te && S.topo.te.default_spine) || 's0';
   return cs === ss
     ? [p.client, cs, p.node]
-    : [p.client, cs, 's0', ss, p.node];
+    : [p.client, cs, via, ss, p.node];
 }
 
 function clientSwitch(iotId) {
@@ -1208,8 +1346,8 @@ function frame(now) {
 
 // A routing decision: fire one bright, labelled pulse down the path that was
 // actually chosen, so the moment of the decision is visible even at low traffic.
-function routePulse(iotId, srvId, score) {
-  const pts = pathFor(iotId, srvId);
+function routePulse(iotId, srvId, score, spine) {
+  const pts = pathFor(iotId, srvId, spine);
   if (!pts || !gPulse) return;
 
   const c = el('circle', { cx: pts[0].x, cy: pts[0].y, r: 6, fill: 'var(--accent)' });
@@ -1796,6 +1934,16 @@ function log(ev) {
       desc = `weights → [${(ev.next_weights || []).map(x => x.toFixed(2)).join(', ')}] · ` +
              `reward ${ev.reward != null ? ev.reward.toFixed(3) : '?'} (${ev.outcomes} outcomes)`;
       break;
+    case 'path_reroute':
+      desc = `${ev.client_ip}:${ev.client_port} → ${esc(ev.node)} moved from spine <b>${esc(ev.from_spine)}</b> `
+           + `to <b>${esc(ev.to_spine)}</b> — ${esc(ev.reason)} (rules rewritten in ${ev.install_ms} ms)`;
+      break;
+    case 'link_state':
+      desc = ev.kind === 'spine'
+        ? `spine <b>${esc(ev.spine)}</b> ${ev.up ? 'connected' : 'DISCONNECTED'}`
+        : `link <b>${esc(ev.spine)}–${esc(ev.leaf)}</b> ${ev.up ? 'up' : 'DOWN'}`
+          + (ev.moved != null ? ` — ${ev.moved} connection(s) moved` : '');
+      break;
     case 'reroute':
       desc = `${ev.client_ip}:${ev.client_port} re-steered <b>${ev.from_node}</b> → `
            + `<b>${ev.to_node}</b> (${ev.resteer_ms} ms after collapse)`;
@@ -1932,10 +2080,16 @@ function resetForTopology(graph, ts) {
   // live ledger, not this pass over the stream.
   LEDGER.blocks = []; LEDGER.pending = 0; LEDGER.rejected = 0; LEDGER.tampered = null;
   scheduleLedgerRender();
+  S.portBps = {};
+  S.connSpine = new Map();
+  S.te = null;
+  S.linkDown = new Set();
   drawTopology();
   renderNodeStructure();
   renderTrust();
   renderBalance();
+  renderFabricLoad();
+  renderCoding();
   startAuditorPolling();
   scheduleSecurityRender();
 }
@@ -2057,10 +2211,35 @@ function handle(ev) {
       S.lastRoute[ev.chosen] = { client: iot, score: ev.edge_score };
       S.routeCounts[ev.chosen] = (S.routeCounts[ev.chosen] || 0) + 1;
       S.routeTotal++;
-      routePulse(iot, ev.chosen, ev.edge_score);
+      routePulse(iot, ev.chosen, ev.edge_score, ev.spine);
       renderBalance();
       break;
     }
+
+    // Traffic engineering (leaf-spine): which spine each connection rides,
+    // live moves between spines, link/spine up-down, and the fabric snapshot.
+    case 'path':
+      if (ev.spine) S.connSpine.set(`${ev.client_ip}:${ev.client_port}`, ev.spine);
+      if (S.connSpine.size > 6000) S.connSpine.delete(S.connSpine.keys().next().value);
+      return;   // one per connection: too frequent to log
+
+    case 'path_reroute':
+      S.connSpine.set(`${ev.client_ip}:${ev.client_port}`, ev.to_spine);
+      rebuildPaths(S.flows);
+      break;
+
+    case 'link_state':
+      if (ev.kind === 'link') {
+        const k = `${ev.spine}|${ev.leaf}`;
+        if (ev.up) S.linkDown.delete(k); else S.linkDown.add(k);
+      }
+      scheduleFabricRender();
+      break;
+
+    case 'te_snapshot':
+      S.te = ev;
+      scheduleFabricRender();
+      return;   // every poll: too frequent to log
 
     case 'flow_stats':
       S.flows = S.flows.filter(f => f.dpid !== ev.dpid).concat(ev.rules)
@@ -2075,7 +2254,10 @@ function handle(ev) {
       // never feeds routing (deck fidelity). Not a % of capacity: the measured
       // bps is what the switch actually reports (see controller/port_stats.py).
       S.portLoad[ev.dpid] = ev.ports.reduce((a, p) => a + p.total_bps, 0);
+      S.portBps[ev.dpid] = {};
+      for (const p of ev.ports) S.portBps[ev.dpid][p.port] = p.total_bps;
       renderThroughput();
+      scheduleFabricRender();
       return;   // too frequent to log
 
     case 'quarantine': {
@@ -3404,6 +3586,256 @@ function wireChartHover(host, defs, g) {
   }
 }
 
+// ----------------------------------------------- traffic engineering ----
+// Every number here is a port counter the switch reported (port_stats), read
+// at the switch end of each fabric link. Capacity is the CONFIGURED link rate
+// (topology.spine_link_mbps): the switch cannot report a tc-imposed rate.
+let _fabricTimer = null;
+function scheduleFabricRender() {
+  if (_fabricTimer !== null) return;
+  _fabricTimer = setTimeout(() => { _fabricTimer = null; renderFabricLoad(); }, 500);
+}
+
+function fmtBps(bps) {
+  if (bps >= 1e6) return (bps / 1e6).toFixed(2) + ' Mb/s';
+  if (bps >= 1e3) return (bps / 1e3).toFixed(1) + ' kb/s';
+  return Math.round(bps) + ' b/s';
+}
+
+function fabricLinkBps(l) {
+  // The spine's end of the link (port_a on l.a, the spine): what that port
+  // sent plus received, i.e. both directions of this one link.
+  const sp = S.nodes[l.a];
+  const ports = sp && S.portBps[sp.dpid];
+  if (!ports || ports[l.port_a] === undefined) return null;
+  return ports[l.port_a];
+}
+
+function utilColor(u) {
+  return u >= 0.8 ? 'var(--bad)' : u >= 0.5 ? 'var(--warn)' : 'var(--accent)';
+}
+
+const BAND_CHIP = {
+  full: '<span class="chip good">trusted</span>',
+  suspect: '<span class="chip warn">suspect</span>',
+  probation: '<span class="chip warn">probation</span>',
+  quarantined: '<span class="chip bad">quarantined</span>',
+};
+
+function renderFabricLoad() {
+  const te = S.topo && S.topo.te;
+  const panel = document.getElementById('tePanel');
+  const legend = document.getElementById('fabricLegend');
+  if (!te) { if (panel) panel.style.display = 'none'; if (legend) legend.style.display = 'none'; return; }
+  panel.style.display = ''; legend.style.display = '';
+  const snap = S.te;
+  const snapLink = {};
+  if (snap) for (const l of snap.links) snapLink[`${l.spine}|${l.leaf}`] = l;
+
+  // ---- links: colour = utilisation of configured capacity (per direction),
+  // width = measured rate relative to the busiest fabric link, dashed = down.
+  const fab = S.topo.links.filter(l => l.kind === 'spine_link');
+  const rows = fab.map(l => {
+    const sl = snapLink[`${l.a}|${l.b}`];
+    const bps = sl ? sl.tx_bps + sl.rx_bps : fabricLinkBps(l);
+    const util = sl ? sl.util : null;
+    const down = S.linkDown.has(`${l.a}|${l.b}`) || (sl && sl.up === false);
+    return { l, bps, util, down };
+  });
+  const max = Math.max(1, ...rows.map(r => r.bps || 0));
+  for (const r of rows) {
+    const line = gLinks && gLinks.querySelector(`line[data-a="${r.l.a}"][data-b="${r.l.b}"]`);
+    const lbl = gLinks && gLinks.querySelector(`text[data-load="${r.l.a}|${r.l.b}"]`);
+    if (line) {
+      if (r.down) {
+        line.style.stroke = 'var(--bad)'; line.style.strokeWidth = '2';
+        line.style.strokeDasharray = '6 4'; line.style.opacity = '0.9';
+      } else {
+        const rel = r.bps ? r.bps / max : 0;
+        line.style.strokeDasharray = '';
+        line.style.stroke = r.bps ? utilColor(r.util || 0) : '';
+        line.style.strokeWidth = String(1.5 + 5 * rel);
+        line.style.opacity = r.bps ? String(0.45 + 0.55 * rel) : '';
+      }
+    }
+    if (lbl) {
+      lbl.textContent = r.down ? 'DOWN'
+        : r.bps ? fmtBps(r.bps) + (r.util != null && r.util >= 0.001 ? ` · ${(r.util * 100).toFixed(1)}%` : '')
+        : '';
+    }
+  }
+
+  // ---- spine boxes: border by trust band.
+  if (snap && gNodes) {
+    for (const sp of snap.spines) {
+      const g = gNodes.querySelector(`g[data-id="${sp.spine}"]`);
+      const box = g && g.querySelector('rect');
+      if (!box) continue;
+      box.style.stroke = !sp.connected ? '#484f58'
+        : sp.band === 'quarantined' ? 'var(--bad)'
+        : (sp.band === 'suspect' || sp.band === 'probation') ? 'var(--warn)' : '';
+      box.style.strokeWidth = sp.band === 'full' ? '' : '2.5';
+    }
+  }
+
+  // ---- panel
+  const nLeaves = S.topo.nodes.filter(n => n.kind === 'edge_switch').length;
+  const pct = v => v == null ? '—' : (v * 100).toFixed(v < 0.01 ? 2 : 1) + '%';
+  const head = `<div style="font-size:12px;margin-bottom:8px">
+      <b>${te.spines.length}</b> spines × <b>${nLeaves}</b> leaves — any two leaves have
+      <b>${te.spines.length}</b> paths. Path choice: <span class="m">${esc(te.path_selection)}</span>.
+    </div>`;
+  let metrics = '';
+  if (snap) {
+    const tile = (k, v, title) => `<div title="${title}" style="padding:6px 10px;border:1px solid var(--border);border-radius:6px;background:var(--panel-2)">
+        <div style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px">${k}</div>
+        <div style="font-size:15px;font-weight:600;font-variant-numeric:tabular-nums">${v}</div></div>`;
+    metrics = `<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+      ${tile('MLU', pct(snap.mlu), 'Maximum link utilisation: the busiest fabric link, per direction, as a share of its configured capacity')}
+      ${tile('Jain fairness', snap.jain == null ? '—' : snap.jain.toFixed(3), 'Jain index of load across spines: 1.0 = perfectly even, 1/n = all on one spine')}
+      ${tile('paths in use', `${snap.paths_in_use} / ${te.spines.length}`, 'Spines carrying at least one live connection')}
+      ${tile('live connections', `${snap.conns}`, `${snap.conns_local} of them same-leaf (no spine needed)`)}
+      ${tile('reroutes / min', `${snap.reroutes_per_min}`, 'Live connections moved between spines in the last minute (congestion, failure or quarantine)')}
+      ${tile('path decision', snap.decision_ms_mean == null ? '—' : `${snap.decision_ms_mean} ms`, `p95 ${snap.decision_ms_p95} ms — time to choose a spine, on top of the server choice`)}
+      ${tile('mode', esc(snap.mode), 'te.mode')}
+    </div>`;
+  }
+  let table;
+  if (snap) {
+    const body = snap.spines.map(sp => `<tr>
+      <td><b>${esc(sp.spine)}</b>${sp.spine === te.cx_switch ? ' <span class="m">· cx</span>' : ''}</td>
+      <td>${sp.connected ? `<span class="chip good">up</span>` : '<span class="chip bad">down</span>'}
+          <span class="m">${sp.links_up}/${sp.links} links</span></td>
+      <td>${BAND_CHIP[sp.band] || esc(sp.band)} <span class="num">${sp.trust.toFixed(2)}</span></td>
+      <td class="num">${sp.conns}</td>
+      <td class="num">${fmtBps(sp.bps)}</td>
+      <td style="min-width:90px"><div style="height:10px;background:#21262d;border-radius:3px">
+        <div style="width:${(sp.share * 100).toFixed(1)}%;height:100%;background:var(--accent);border-radius:3px"></div></div>
+        <span class="m">${(sp.share * 100).toFixed(0)}% of new</span></td>
+      <td class="num" style="color:${utilColor(sp.max_util)}">${pct(sp.max_util)}</td>
+      <td class="num">${sp.rtt_ms == null ? '—' : sp.rtt_ms + ' ms'}${sp.probe_loss ? ` <span style="color:var(--bad)">loss ${pct(sp.probe_loss)}</span>` : ''}</td>
+      <td class="num">${sp.task_success == null ? '—' : pct(sp.task_success)} <span class="m">(${sp.tasks})</span></td>
+      <td>${sp.verdict ? `<span class="chip bad">${esc(sp.verdict.verdict || '')}</span>` : '<span class="m">—</span>'}</td>
+    </tr>`).join('');
+    table = `<table><tr><th>spine</th><th>state</th><th>trust</th><th>conns</th><th>load</th><th>path share</th>
+      <th>max link util</th><th>probe RTT</th><th>task success</th><th>witness</th></tr>${body}</table>`;
+  } else {
+    const loads = fab.map(fabricLinkBps);
+    const total = loads.reduce((a, v) => a + (v || 0), 0);
+    const body = te.spines.map(sp => {
+      const mine = fab.map((l, i) => [l, loads[i]]).filter(([l]) => l.a === sp);
+      const bps = mine.reduce((a, [, v]) => a + (v || 0), 0);
+      const share = total > 0 ? bps / total : 0;
+      const node = S.nodes[sp] || {};
+      return `<tr><td><b>${esc(sp)}</b>${sp === te.cx_switch ? ' <span class="m">· cx</span>' : ''}</td>
+        <td>${S.seenSwitches.has(node.dpid) ? '<span class="chip good">up</span>' : '<span class="chip muted">not connected</span>'}</td>
+        <td class="num">${mine.length}</td><td class="num">${fmtBps(bps)}</td>
+        <td class="num">${(share * 100).toFixed(0)}%</td>
+        <td>${sp === te.default_spine ? '<span class="chip good">carries every inter-leaf connection</span>'
+                                      : '<span class="chip muted">idle: traffic engineering is off</span>'}</td></tr>`;
+    }).join('');
+    table = `<table><tr><th>spine</th><th>switch</th><th>links</th><th>measured load</th><th>share</th><th>role</th></tr>${body}</table>`;
+  }
+  document.getElementById('te').innerHTML = head + metrics + table
+    + `<div style="font-size:10px;color:var(--muted);margin-top:6px">Load and utilisation are OFPPortStats counters at each spine port;
+       utilisation is per direction against the configured link rate (the switch cannot report a tc-imposed rate).</div>`;
+}
+
+// ------------------------------------------------------ network coding ----
+// Sizes come from simulation/coding.py really encoding and decoding a task of
+// the configured size at controller start (topology graph, `coding`). Each
+// scenario's "decoded" is an actual decode checked byte for byte, not a rule.
+let NC_SCEN = 0;
+function ncSet(i) { NC_SCEN = i; renderCoding(); }
+
+function renderCoding() {
+  const c = S.topo && S.topo.coding;
+  const panel = document.getElementById('ncPanel');
+  if (!c) { if (panel) panel.style.display = 'none'; return; }
+  panel.style.display = '';
+  document.getElementById('ncNote').textContent =
+    c.enabled ? '— coded transport enabled' : '— real codec output; coded traffic is not live yet';
+  const sc = c.scenarios[Math.min(NC_SCEN, c.scenarios.length - 1)];
+  const lost = sc.lost_path;
+  const B = v => v.toLocaleString() + ' B';
+  const maxB = Math.max(c.task_bytes, c.coded.wire_bytes, c.baselines.duplication.wire_bytes);
+  const pct = v => (100 * v / maxB).toFixed(2) + '%';
+  const f = c.fragment;
+  const nData = c.stripes * c.k, nPar = c.stripes * (c.n - c.k);
+  const hdrTotal = c.coded.fragments * c.header_bytes;
+  const wireTotal = c.coded.fragments * c.wire_overhead_bytes;
+
+  const buttons = c.scenarios.map((s, i) =>
+    `<button class="${i === NC_SCEN ? 'on' : ''}" onclick="ncSet(${i})">${
+      s.lost_path ? 'spine ' + esc(s.lost_path) + ' drops everything' : 'all spines deliver'}</button>`).join('');
+
+  const stage = (label, sub, barHtml, val) => `<div class="stage">
+      <div class="lbl"><b>${label}</b>${sub}</div><div class="bar">${barHtml}</div>
+      <div class="val">${val}</div></div>`;
+
+  // Stripe 0 drawn fragment by fragment, with the spine each one rides.
+  const stripe0 = Array.from({ length: c.n }, (_, i) => {
+    const path = c.paths[i % c.paths.length];
+    const gone = path === lost;
+    return `<span class="frag ${i < c.k ? 'd' : 'p'} ${gone ? 'x' : ''}">${i < c.k ? 'D' + i : 'P' + (i - c.k)}
+      → ${esc(path)}</span>`;
+  }).join('');
+
+  const spineRows = c.paths.map(p => {
+    const pp = c.per_path[p];
+    const gone = p === lost;
+    return stage(`via ${esc(p)}`, `<br>fragments ${pp.indices.map(i => i < c.k ? 'D' + i : 'P' + (i - c.k)).join(', ')} of each stripe`,
+      `<span class="${gone ? 'seg-lost' : 'seg-wire'}" style="width:${pct(pp.wire_bytes)}"></span>`,
+      gone ? `<span class="fail">0 B (lost ${B(pp.wire_bytes)})</span>` : `${B(pp.wire_bytes)}<br><span class="m">${pp.fragments} datagrams</span>`);
+  }).join('');
+
+  const r = sc.received;
+  const perStripe = c.paths.filter(p => p !== lost).reduce((a, p) => a + c.per_path[p].indices.length, 0);
+  const verdict = sc.decoded
+    ? `<span class="ok">✓ ${B(sc.decoded_bytes)} rebuilt, SHA-256 matches the original</span>`
+    : `<span class="fail">✗ cannot decode — each stripe has ${perStripe} of the ${c.k} fragments it needs</span>`;
+
+  const bl = c.baselines;
+  const yes = v => v ? '<span class="ok">yes</span>' : '<span class="fail">no</span>';
+
+  document.getElementById('nc').innerHTML = `
+    <div class="scen">${buttons}</div>
+    ${stage('1 · at the source', '<br>one IoT task (payload)',
+      `<span class="seg-task" style="width:${pct(c.task_bytes)}"></span>`, B(c.task_bytes))}
+    <div class="arrow">↓ split into ${c.stripes} stripes of k=${c.k} × ${B(c.fragment_bytes)}${c.padding_bytes ? ` (${B(c.padding_bytes)} zero padding)` : ''}; add ${c.n - c.k} parity fragment(s) per stripe — Cauchy Reed–Solomon, any ${c.k} of ${c.n} rebuild a stripe · encode ${c.encode_ms} ms</div>
+    ${stage('2 · after coding', `<br>${c.coded.fragments} datagrams: ${nData} data + ${nPar} parity`,
+      `<span class="seg-data" style="width:${pct(nData * c.fragment_bytes)}"></span><span class="seg-par" style="width:${pct(nPar * c.fragment_bytes)}"></span><span class="seg-hdr" style="width:${pct(hdrTotal)}"></span><span class="seg-wire" style="width:${pct(wireTotal)}"></span>`,
+      `${B(c.coded.wire_bytes)}<br><span class="m">×${(c.coded.wire_bytes / c.task_bytes).toFixed(2)} the task</span>`)}
+    <div class="arrow">↓ fragment i of every stripe rides spine i mod ${c.paths.length} — stripe 0: ${stripe0}</div>
+    ${spineRows}
+    <div class="arrow">↓ the server keeps fragments whose tag verifies and decodes once it has ${c.k} per stripe</div>
+    ${stage('3 · at the destination', `<br>${r.fragments} of ${c.coded.fragments} datagrams arrived`,
+      `<span class="seg-wire" style="width:${pct(r.wire_bytes)}"></span>`, B(r.wire_bytes))}
+    ${stage('4 · decoded', `<br>decode ${sc.decode_ms} ms`,
+      sc.decoded ? `<span class="seg-task" style="width:${pct(sc.decoded_bytes)}"></span>` : '<span class="seg-lost" style="width:100%"></span>',
+      sc.decoded ? B(sc.decoded_bytes) : '<span class="fail">0 B</span>')}
+    <div style="margin:8px 0 0">${verdict}</div>
+
+    <h3>One fragment on the wire — ${B(f.wire_bytes)}</h3>
+    <div class="anat">
+      <span style="width:${(100 * 14 / f.wire_bytes).toFixed(2)}%;background:#6e7681" title="Ethernet 14 B"></span>
+      <span style="width:${(100 * 20 / f.wire_bytes).toFixed(2)}%;background:#8b949e" title="IPv4 20 B"></span>
+      <span style="width:${(100 * 8 / f.wire_bytes).toFixed(2)}%;background:#adbac7" title="UDP 8 B"></span>
+      <span style="width:${(100 * c.header_bytes / f.wire_bytes).toFixed(2)}%;background:var(--warn)" title="coding header ${c.header_bytes} B"></span>
+      <span style="flex:1;background:var(--accent)">fragment payload ${B(f.payload_bytes)}</span>
+    </div>
+    <div style="font-size:10px;color:var(--muted)">Ethernet 14 + IPv4 20 + UDP 8 + coding header ${c.header_bytes}
+      (task id, stripe, index, k, n, lengths, 16 B integrity tag) + payload ${f.payload_bytes} = ${f.wire_bytes} B</div>
+
+    <h3>Against the alternatives (same task, same framing)</h3>
+    <table><tr><th>scheme</th><th>bytes on the wire</th><th>× task</th><th>survives losing any one spine</th></tr>
+      <tr><td>uncoded (one copy, one path)</td><td class="num">${B(bl.uncoded.wire_bytes)}</td><td class="num">${(bl.uncoded.wire_bytes / c.task_bytes).toFixed(2)}</td><td>${yes(bl.uncoded.survives_one_path_loss)}</td></tr>
+      <tr><td>duplication (a full copy per spine)</td><td class="num">${B(bl.duplication.wire_bytes)}</td><td class="num">${(bl.duplication.wire_bytes / c.task_bytes).toFixed(2)}</td><td>${yes(bl.duplication.survives_one_path_loss)}</td></tr>
+      <tr><td><b>coded k=${c.k}, n=${c.n}</b></td><td class="num">${B(bl.coded.wire_bytes)}</td><td class="num">${(bl.coded.wire_bytes / c.task_bytes).toFixed(2)}</td><td>${yes(bl.coded.survives_one_path_loss)}</td></tr>
+    </table>
+    <div style="font-size:10px;color:var(--muted);margin-top:6px">${esc(c.source)}. Bar widths share one scale: duplication, the largest, is the full width.</div>`;
+}
+
 // ----------------------------------------------------------------- boot ----
 function setConn(state, text) {
   document.getElementById('connDot').className = 'dot ' + state;
@@ -3423,6 +3855,8 @@ async function boot() {
   S.topo.nodes.forEach(n => S.nodes[n.id] = n);
   drawTopology();
   renderNodeStructure();
+  renderFabricLoad();
+  renderCoding();
 
   startAuditorPolling();
   document.getElementById('vip').textContent = `VIP ${S.topo.vip}`;

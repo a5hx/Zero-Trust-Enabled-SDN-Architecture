@@ -24,7 +24,7 @@ handle_reply().
 import logging
 import threading
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from os_ken.lib import hub
 
@@ -43,12 +43,17 @@ class PortStatsPoller:
         datapaths: Dict[int, Any],
         bus: Any,
         poll_interval_s: float = 1.0,
+        on_ports: Optional[Callable[[int, List[Dict[str, Any]]], None]] = None,
     ) -> None:
         # Shared reference to TrustBalancerApp._datapaths (not a copy): switches
         # connect after this object is built and must be picked up live.
         self._datapaths = datapaths
         self.bus = bus
         self.poll_interval_s = poll_interval_s
+        # Called with (dpid, ports) after each reply: the traffic-engineering
+        # state (controller/te_state.py) reads link rates from here, so the
+        # rate arithmetic exists once.
+        self.on_ports = on_ports
         self._stop = False
 
         self._lock = threading.Lock()
@@ -112,6 +117,8 @@ class PortStatsPoller:
                 ports.append(entry)
 
         self.bus.publish('port_stats', dpid=dpid, ports=ports)
+        if self.on_ports is not None:
+            self.on_ports(dpid, ports)
 
     def snapshot(self) -> List[Dict[str, Any]]:
         """Current per-port rates across all switches, for GET /api/ports."""

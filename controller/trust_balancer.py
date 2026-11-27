@@ -60,6 +60,11 @@ from security.authenticator import (
 from contracts.inventory import Inventory
 from security.admin_auth import load_admin_token, resolve_shared_key_hex
 from simulation.addressing import srv_index
+from simulation.fabric import build_fabric
+from controller import pipeline
+from controller.forwarding import build_forwarding, send_arp_reply
+from controller.te_state import TEState, te_settings
+from controller.path_selector import PathSelector
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +315,49 @@ def _device_roster(cfg: Dict[str, Any]) -> Dict[str, str]:
     # hardware. Still {} when neither names any device.
     return Inventory.from_config(cfg).roster()
 
+def _te_graph_block(cfg: Dict[str, Any], fabric) -> Dict[str, Any]:
+    """What the dashboard needs to know about path selection on this fabric."""
+    s = te_settings(cfg)
+    block = {
+        'spines': [sp.name for sp in fabric.spines],
+        'default_spine': 's0',
+        'cx_switch': 's0',
+        'enabled': bool(s['enabled']),
+    }
+    if s['enabled']:
+        block['mode'] = s['mode']
+        block['weights'] = {'load': s['weight_load'], 'trust': s['weight_trust'],
+                            'latency': s['weight_latency']}
+        block['util_threshold'] = s['util_threshold']
+        block['path_selection'] = {
+            'static': 'static: every inter-leaf connection uses s0',
+            'ecmp': 'ECMP: 5-tuple hash over the up spines (blind to load and trust)',
+            'load': 'load-aware: best of 2 spines by link utilisation',
+            'trust': 'trust-aware: best of 2 spines by switch trust',
+            'full': 'load + trust + latency: best of 2 spines by PathScore',
+        }[s['mode']]
+    else:
+        block['path_selection'] = 'static: every inter-leaf connection uses s0 (te.enabled: false)'
+    return block
+
+
+_CODING_PREVIEW_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+
+
+def _coding_preview(cfg: Dict[str, Any], spines: Tuple[str, ...]) -> Dict[str, Any]:
+    """simulation/coding.py preview() for this config, computed once:
+    topology_graph() is served on every dashboard load."""
+    from simulation.coding import coding_settings, preview
+    s = coding_settings(cfg)
+    key = (s['k'], s['n'], s['fragment_bytes'], s['preview_task_bytes'], spines)
+    if key not in _CODING_PREVIEW_CACHE:
+        result = preview(s['k'], s['n'], s['fragment_bytes'], s['preview_task_bytes'],
+                         list(spines))
+        result['enabled'] = bool(s['enabled'])
+        _CODING_PREVIEW_CACHE[key] = result
+    return _CODING_PREVIEW_CACHE[key]
+
+
 def auditor_status_url(cfg: Dict[str, Any]) -> Optional[str]:
     """The auditor's GET /auditor/status URL as a dashboard viewer must reach
     it, or None when no auditor is configured. `status_url` overrides; else it
@@ -336,9 +384,9 @@ class TrustBalancerApp(app_manager.OSKenApp):
             TCP connections to the VIP to the controller, and holds the
             per-connection rewrite rules the controller installs dynamically.
             Miss -> goto TABLE_L2.
-        TABLE_L2 (1): ordinary MAC-learning switch, identical logic to
-            learning_switch_13.py, just relocated to table_id=1 so it never
-            competes with the VIP rules in table 0.
+        TABLE_L2 (1): forwarding, behind controller/forwarding.py: the
+            MAC-learning switch (learning_switch_13.py's logic) for the tree,
+            computed per-host rules with no flooding for the leaf-spine fabric.
 
     Routing itself is enforced entirely in the data plane (the rewrite rules
     installed in TABLE_VIP): an IoT client only ever addresses the VIP and is
@@ -349,8 +397,8 @@ class TrustBalancerApp(app_manager.OSKenApp):
 
     OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
 
-    TABLE_VIP = 0
-    TABLE_L2 = 1
+    TABLE_VIP = pipeline.TABLE_VIP
+    TABLE_L2 = pipeline.TABLE_L2
 
     # Above the drop rules: quarantine must not black-hole the health check that
     # would clear it. FlowMonitor's /status poll is the only thing that can drive
@@ -392,6 +440,12 @@ class TrustBalancerApp(app_manager.OSKenApp):
     # Trial-passage rules (PRIO_TRIAL_PASSAGE): their own cookie space, so flow
     # statistics and the switch witness never read them as a server's VIP rules.
     TRIAL_PASSAGE_COOKIE_BASE = 0x5D00000000000000
+    # Traffic engineering: the per-connection reverse-path pin on the SERVER's
+    # leaf (the forward rewrite on the client's leaf keeps its VIP cookie). Low
+    # byte = server index, so quarantine deletes a server's pins in one sweep;
+    # which spine a pin uses is in te_state, so a re-steer can modify the rule
+    # in place without its cookie going stale.
+    PATH_CONN_COOKIE_BASE = 0x5F00000000000000
     # Per-client meters live above the per-server ones (1..N).
     CLIENT_METER_BASE = 1000
     PRIO_MISS = 0
@@ -588,7 +642,22 @@ class TrustBalancerApp(app_manager.OSKenApp):
         self._client_labels: Dict[str, Optional[str]] = {}
 
         self._datapaths: Dict[int, Any] = {}
-        self._mac_to_port: Dict[int, Dict[str, int]] = {}
+        # Table-1 forwarding (controller/forwarding.py), chosen by
+        # topology.kind: L2Learning for the tree, PathForwarding for leafspine.
+        # The fabric is the same description simulation/topology.py builds.
+        self.fabric = build_fabric(cfg)
+        self.forwarding = build_forwarding(cfg, self._send_flow_mod, self.fabric)
+        logger.info("Topology %s, forwarding %s", self.fabric.kind, self.forwarding.name)
+        # Traffic engineering (controller/te_state.py, path_selector.py): which
+        # spine each connection rides. Off unless te.enabled; needs leafspine.
+        self.te_cfg = te_settings(cfg)
+        self.te: Optional[TEState] = TEState(self.fabric, self.te_cfg) if self.te_cfg['enabled'] else None
+        self.path_selector: Optional[PathSelector] = PathSelector(self.te) if self.te else None
+        if self.te is not None:
+            logger.info("Traffic engineering ON: mode=%s, %d spines",
+                        self.te_cfg['mode'], len(self.te.spines))
+        # Kept as an alias of the learning table (empty for PathForwarding).
+        self._mac_to_port: Dict[int, Dict[str, int]] = getattr(self.forwarding, 'mac_to_port', {})
         self._cookie_base = 0x5A00000000000000
 
         # Real link parameters reported by simulation/topology.py over
@@ -722,6 +791,23 @@ class TrustBalancerApp(app_manager.OSKenApp):
                 self.api_port,
             )
 
+        if self.te is not None:
+            # TE needs both counters whether or not the dashboard is on.
+            from controller.flow_stats import FlowStatsPoller
+            from controller.port_stats import PortStatsPoller
+            if self.flow_stats is None:
+                self.flow_stats = FlowStatsPoller(
+                    datapaths=self._datapaths, bus=self.bus,
+                    poll_interval_s=self.monitor_interval_s)
+                hub.spawn(self.flow_stats.run)
+            if self.port_stats is None:
+                self.port_stats = PortStatsPoller(
+                    datapaths=self._datapaths, bus=self.bus,
+                    poll_interval_s=self.monitor_interval_s)
+                hub.spawn(self.port_stats.run)
+            self.port_stats.on_ports = self._te_on_ports
+            hub.spawn(self._te_loop)
+
         logger.info(
             "TrustBalancerApp started: vip=%s:%d, api=%s:%d, nodes=%s",
             self.vip_ip, self.vip_port, self.api_host, self.api_port,
@@ -747,7 +833,6 @@ class TrustBalancerApp(app_manager.OSKenApp):
         parser = dp.ofproto_parser
 
         self._datapaths[dp.id] = dp
-        self._mac_to_port.setdefault(dp.id, {})
 
         # TABLE_VIP: default miss -> goto TABLE_L2 (no other action).
         self._install_goto_l2(dp, self.TABLE_VIP, self.PRIO_MISS, parser.OFPMatch(), [])
@@ -767,10 +852,13 @@ class TrustBalancerApp(app_manager.OSKenApp):
         tcp_actions = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER, ofproto.OFPCML_NO_BUFFER)]
         self._install_terminal(dp, self.TABLE_VIP, self.PRIO_NEW_TASK, tcp_match, tcp_actions)
 
-        # TABLE_L2: miss -> controller (same rule learning_switch_13.py used,
-        # just relocated to table_id=1).
-        l2_miss_actions = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER, ofproto.OFPCML_NO_BUFFER)]
-        self._install_terminal(dp, self.TABLE_L2, self.PRIO_MISS, parser.OFPMatch(), l2_miss_actions)
+        # TABLE_L2 (and, for leaf-spine, the all-ARP punt in TABLE_VIP):
+        # owned by the forwarding strategy.
+        self.forwarding.on_switch_connect(dp)
+        if self.te is not None:
+            sp = self.te.set_spine_connected(dp.id, True)
+            if sp is not None:
+                self.bus.publish('link_state', kind='spine', spine=sp.name, up=True)
 
         # Graduated response capability probe: ask whether this switch supports
         # OpenFlow meters. The reply (meter_features_handler) records support and
@@ -796,6 +884,16 @@ class TrustBalancerApp(app_manager.OSKenApp):
             falsify(ev.msg.body, lie, self.vip_ip, FlowStatsPoller._node_for_cookie)
         if self.flow_stats is not None:
             self.flow_stats.handle_reply(ev)
+        if self.te is not None:
+            te_rules = []
+            for st in ev.msg.body:
+                try:
+                    match = dict(st.match.items())
+                except (AttributeError, TypeError):
+                    continue
+                te_rules.append({'cookie': st.cookie, 'priority': st.priority, 'match': match,
+                                 'bytes': st.byte_count, 'packets': st.packet_count})
+            self.te.on_conn_counters(te_rules, ev.msg.datapath.id)
         if self.witness is not None:
             from controller.flow_stats import FlowStatsPoller
             rules = []
@@ -965,7 +1063,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
         if msg.table_id == self.TABLE_VIP:
             self._handle_table_vip(dp, msg, pkt, eth, in_port)
         else:
-            self._handle_table_l2(dp, msg, pkt, eth, in_port)
+            self.forwarding.handle_packet_in(dp, msg, pkt, eth, in_port)
 
     # ------------------------------------------------------------------ #
     # TABLE_VIP handling                                                  #
@@ -975,6 +1073,9 @@ class TrustBalancerApp(app_manager.OSKenApp):
             arp_pkt = pkt.get_protocols(arp.arp)[0]
             if arp_pkt.opcode == arp.ARP_REQUEST and arp_pkt.dst_ip == self.vip_ip:
                 self._send_arp_reply(dp, in_port, arp_pkt, eth)
+            else:
+                # Leaf-spine punts every ARP here; the tree never does.
+                self.forwarding.handle_arp(dp, in_port, arp_pkt, eth)
             return
 
         if eth.ethertype != ether_types.ETH_TYPE_IP:
@@ -1025,8 +1126,10 @@ class TrustBalancerApp(app_manager.OSKenApp):
             return
 
         self.state.register_dispatch(client_ip, client_port, chosen)
+        path = self._choose_path(client_ip, client_port, chosen, probation)
         self._install_vip_pair(
             dp, client_ip, client_port, chosen, probation=probation,
+            spine=path.spine if path is not None else None,
         )
         self._resend_packet(dp, msg, in_port)
 
@@ -1051,6 +1154,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             decision_ms=round(decision_ms, 2), dpid=dp.id,
             probation=probation,
             **({'witness_trial': True} if last.get('witness_trial') else {}),
+            **({'spine': path.spine} if path is not None else {}),
         )
 
     def _check_flood(self, client_ip: str) -> None:
@@ -1140,7 +1244,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
                 inst = []            # no instructions = drop
                 cookie = self.CLIENT_THROTTLE_COOKIE_BASE
                 applied.add('drop')
-            dp.send_msg(parser.OFPFlowMod(
+            self._send_flow_mod(dp, parser.OFPFlowMod(
                 datapath=dp, cookie=cookie, table_id=self.TABLE_VIP,
                 priority=self.PRIO_CLIENT_THROTTLE, match=match, instructions=inst,
                 hard_timeout=throttle.duration_s,
@@ -1233,35 +1337,11 @@ class TrustBalancerApp(app_manager.OSKenApp):
         self._record_client_signal(subject, {signal: 1.0})
 
     def _send_arp_reply(self, dp, in_port, arp_pkt, eth) -> None:
-        parser = dp.ofproto_parser
-        ofproto = dp.ofproto
-
-        reply = packet.Packet()
-        reply.add_protocol(ethernet.ethernet(
-            dst=eth.src, src=self.inventory.vip_mac, ethertype=ether_types.ETH_TYPE_ARP,
-        ))
-        reply.add_protocol(arp.arp(
-            opcode=arp.ARP_REPLY, src_mac=self.inventory.vip_mac, src_ip=self.vip_ip,
-            dst_mac=arp_pkt.src_mac, dst_ip=arp_pkt.src_ip,
-        ))
-        reply.serialize()
-
-        # The reply has to leave by the port the request arrived on, and
-        # OpenFlow drops an output action naming the packet's own ingress port
-        # -- bouncing a packet back that way requires the reserved OFPP_IN_PORT.
-        # Using the literal port number here silently discards every ARP reply
-        # at the switch: clients never resolve the VIP, so no SYN is ever sent
-        # and the VIP punt rule sits at zero packets while the ARP punt rule
-        # climbs with retries.
-        out = parser.OFPPacketOut(
-            datapath=dp, buffer_id=ofproto.OFP_NO_BUFFER, in_port=in_port,
-            actions=[parser.OFPActionOutput(ofproto.OFPP_IN_PORT)], data=reply.data,
-        )
-        dp.send_msg(out)
+        send_arp_reply(dp, in_port, arp_pkt, eth, self.inventory.vip_mac, self.vip_ip)
 
     def _install_vip_pair(
         self, dp, client_ip: str, client_port: int, node_id: str,
-        probation: bool = False,
+        probation: bool = False, spine: Optional[str] = None,
     ) -> None:
         parser = dp.ofproto_parser
         s_ip = self.inventory.server_ip(node_id)
@@ -1299,11 +1379,27 @@ class TrustBalancerApp(app_manager.OSKenApp):
         # (client -> server) flow metered. The reverse path is left unmetered --
         # rate-limiting the *load offered to* a suspect node is the point.
         meter_id = self._meter_for_node(dp, node_id)
-        self._install_goto_l2(
-            dp, self.TABLE_VIP, priority, forward_match, forward_actions,
-            cookie=cookie, idle_timeout=idle_timeout,
-            hard_timeout=hard_timeout, meter_id=meter_id,
-        )
+        # Traffic engineering: pin the connection to its spine. The forward
+        # rewrite leaves the client's leaf straight out of the port toward the
+        # chosen spine instead of going to table 1 (whose rule would send it to
+        # the default spine); the reverse direction is pinned on the server's
+        # leaf below, so the path is symmetric.
+        spine_port = self._spine_port(dp.id, spine) if spine else None
+        if spine_port is not None:
+            self._install_output(
+                dp, self.TABLE_VIP, priority, forward_match,
+                forward_actions + [parser.OFPActionOutput(spine_port)],
+                cookie=cookie, idle_timeout=idle_timeout,
+                hard_timeout=hard_timeout, meter_id=meter_id,
+            )
+            self._install_reverse_pin(client_ip, client_port, node_id, spine,
+                                      priority, idle_timeout, hard_timeout)
+        else:
+            self._install_goto_l2(
+                dp, self.TABLE_VIP, priority, forward_match, forward_actions,
+                cookie=cookie, idle_timeout=idle_timeout,
+                hard_timeout=hard_timeout, meter_id=meter_id,
+            )
 
         # Reverse direction is installed on the SAME datapath (the client's
         # ingress switch), not the server's. The server's OS replies using the
@@ -1341,6 +1437,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             idle_timeout=idle_timeout,
             hard_timeout=hard_timeout,
             probation=probation,
+            **({'spine': spine} if spine_port is not None else {}),
             rate_limited=meter_id is not None,
             rate_limit_kbps=self.rate_limit_kbps if meter_id is not None else None,
             rules=[
@@ -1352,7 +1449,9 @@ class TrustBalancerApp(app_manager.OSKenApp):
                         (f'meter {meter_id} ({self.rate_limit_kbps} kbps), '
                          if meter_id is not None else '')
                         + f'set eth_dst={s_mac}, set ipv4_dst={s_ip}, '
-                          f'set tcp_dst={self.node_port} -> goto table {self.TABLE_L2}'
+                          f'set tcp_dst={self.node_port} -> '
+                        + (f'output:{spine_port} (via {spine})' if spine_port is not None
+                           else f'goto table {self.TABLE_L2}')
                     ),
                 },
                 {
@@ -1406,56 +1505,16 @@ class TrustBalancerApp(app_manager.OSKenApp):
         dp.send_msg(out)
 
     # ------------------------------------------------------------------ #
-    # TABLE_L2 handling -- straight port of learning_switch_13.py         #
-    # ------------------------------------------------------------------ #
-    def _handle_table_l2(self, dp, msg, pkt, eth, in_port) -> None:
-        parser = dp.ofproto_parser
-        ofproto = dp.ofproto
-
-        dst = eth.dst
-        src = eth.src
-        dpid = dp.id
-        self._mac_to_port.setdefault(dpid, {})
-        self._mac_to_port[dpid][src] = in_port
-
-        out_port = self._mac_to_port[dpid].get(dst, ofproto.OFPP_FLOOD)
-        actions = [parser.OFPActionOutput(out_port)]
-
-        if out_port != ofproto.OFPP_FLOOD:
-            match = parser.OFPMatch(in_port=in_port, eth_dst=dst)
-            buffer_id = msg.buffer_id if msg.buffer_id != ofproto.OFP_NO_BUFFER else None
-            self._install_goto_l2_flow_mod(
-                dp, self.TABLE_L2, 1, match, actions, buffer_id=buffer_id,
-            )
-            if buffer_id is not None:
-                return
-
-        data = None
-        if msg.buffer_id == ofproto.OFP_NO_BUFFER:
-            data = msg.data
-
-        out = parser.OFPPacketOut(
-            datapath=dp, buffer_id=msg.buffer_id, in_port=in_port,
-            actions=actions, data=data,
-        )
-        dp.send_msg(out)
-
-    def _install_goto_l2_flow_mod(self, dp, table_id, priority, match, actions, buffer_id=None) -> None:
-        """Table-1 rule with no goto (nothing after L2) -- named for symmetry
-        with the TABLE_VIP installers below, but is really just a terminal
-        apply-actions rule installed directly into table_id=1."""
-        parser = dp.ofproto_parser
-        ofproto = dp.ofproto
-        inst = [parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions)]
-        mod = parser.OFPFlowMod(
-            datapath=dp, table_id=table_id, priority=priority, match=match,
-            instructions=inst, buffer_id=buffer_id if buffer_id is not None else dp.ofproto.OFP_NO_BUFFER,
-        )
-        dp.send_msg(mod)
-
-    # ------------------------------------------------------------------ #
     # Flow-mod helpers                                                    #
     # ------------------------------------------------------------------ #
+    def _send_flow_mod(self, dp, mod) -> None:
+        """The one place every OFPFlowMod leaves this controller
+        (docs/sem_min_plan.md §8.1). A pass-through today; it is where the
+        takeover controller's MASTER-role guard, the installed-rule record and
+        the test hooks attach. tests/test_flow_mod_gate.py checks, from the
+        syntax tree, that no flow-mod is sent any other way."""
+        dp.send_msg(mod)
+
     def _install_terminal(self, dp, table_id, priority, match, actions, cookie: int = 0) -> None:
         """Apply-actions only, no goto -- used for the controller-punt rules
         and the TABLE_L2 miss rule."""
@@ -1466,7 +1525,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             datapath=dp, cookie=cookie, table_id=table_id, priority=priority,
             match=match, instructions=inst,
         )
-        dp.send_msg(mod)
+        self._send_flow_mod(dp, mod)
 
     def _install_goto_l2(
         self, dp, table_id, priority, match, actions, cookie: int = 0,
@@ -1490,7 +1549,172 @@ class TrustBalancerApp(app_manager.OSKenApp):
             match=match, instructions=inst,
             idle_timeout=idle_timeout, hard_timeout=hard_timeout,
         )
-        dp.send_msg(mod)
+        self._send_flow_mod(dp, mod)
+
+    def _install_output(
+        self, dp, table_id, priority, match, actions, cookie: int = 0,
+        idle_timeout: int = 0, hard_timeout: int = 0, meter_id: Optional[int] = None,
+        command: Optional[int] = None,
+    ) -> None:
+        """Apply-actions ending in an explicit output (no goto) -- the TE-pinned
+        forward rewrite and reverse pin. `command` OFPFC_MODIFY_STRICT re-steers
+        an existing rule in place: unlike a re-ADD it keeps the rule's counters,
+        which the switch witness reads cumulatively."""
+        parser = dp.ofproto_parser
+        ofproto = dp.ofproto
+        inst = []
+        if meter_id is not None:
+            inst.append(parser.OFPInstructionMeter(meter_id, ofproto.OFPIT_METER))
+        inst.append(parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions))
+        self._send_flow_mod(dp, parser.OFPFlowMod(
+            datapath=dp, cookie=cookie, table_id=table_id, priority=priority,
+            command=ofproto.OFPFC_ADD if command is None else command,
+            match=match, instructions=inst,
+            idle_timeout=idle_timeout, hard_timeout=hard_timeout,
+        ))
+
+    # ------------------------------------------------------------------ #
+    # Traffic engineering                                                 #
+    # ------------------------------------------------------------------ #
+    def _leaf_dp(self, leaf: Optional[str]):
+        if leaf is None:
+            return None
+        return self._datapaths.get(self.fabric.switch(leaf).dpid)
+
+    def _spine_port(self, dpid: int, spine: str) -> Optional[int]:
+        sw = self.fabric.switch_by_dpid(dpid)
+        if sw is None or sw.role != 'leaf':
+            return None
+        return self.fabric.port_toward(sw.name, spine)
+
+    def _choose_path(self, client_ip: str, client_port: int, node_id: str,
+                     probation: bool = False):
+        """Path selection for a new connection; None when TE is off."""
+        if self.te is None:
+            return None
+        cl = self.te.leaf_of_ip(client_ip)
+        sl = self.te.leaf_of_host(node_id)
+        choice = self.path_selector.choose(
+            client_ip, client_port, self.inventory.server_ip(node_id), self.node_port, cl, sl)
+        self.te.open(client_ip, client_port, node_id, choice.spine,
+                     probation=probation, decision_ms=choice.decision_ms)
+        self.bus.publish(
+            'path', client_ip=client_ip, client_port=client_port, node=node_id,
+            client_leaf=cl, server_leaf=sl, spine=choice.spine, kind=choice.kind,
+            mode=choice.mode, reason=choice.reason, trial=choice.trial,
+            scores=choice.scores, decision_ms=choice.decision_ms,
+        )
+        return choice
+
+    def _reverse_pin_match(self, parser, client_ip: str, client_port: int, node_id: str):
+        return parser.OFPMatch(
+            eth_type=ether_types.ETH_TYPE_IP, ip_proto=inet.IPPROTO_TCP,
+            ipv4_src=self.inventory.server_ip(node_id), tcp_src=self.node_port,
+            ipv4_dst=client_ip, tcp_dst=client_port,
+        )
+
+    def _install_reverse_pin(self, client_ip: str, client_port: int, node_id: str,
+                             spine: str, priority: int, idle_timeout: int,
+                             hard_timeout: int, command: Optional[int] = None) -> None:
+        """The server's replies leave the server's leaf toward the SAME spine
+        the requests came through. Without this, table 1 would send them to
+        the default spine and every path would be asymmetric."""
+        sdp = self._leaf_dp(self.te.leaf_of_host(node_id))
+        if sdp is None:
+            return
+        port = self._spine_port(sdp.id, spine)
+        if port is None:
+            return
+        parser = sdp.ofproto_parser
+        self._install_output(
+            sdp, self.TABLE_VIP, priority,
+            self._reverse_pin_match(parser, client_ip, client_port, node_id),
+            [parser.OFPActionOutput(port)],
+            cookie=self.PATH_CONN_COOKIE_BASE | srv_index(node_id),
+            idle_timeout=idle_timeout, hard_timeout=hard_timeout, command=command,
+        )
+
+    def _resteer(self, conn, new_spine: str, reason: str) -> bool:
+        """Move a live connection to another spine without breaking it: both
+        pinned rules are modified in place (endpoints and rewrites unchanged,
+        counters kept), so the TCP connection carries on over the new path."""
+        old = conn.spine
+        cdp = self._leaf_dp(conn.client_leaf)
+        if cdp is None or old is None or self.te.move(conn.key, new_spine, reason) is None:
+            return False
+        t0 = time.monotonic()
+        parser = cdp.ofproto_parser
+        node_id = conn.server
+        priority = self.PRIO_PROBATION if conn.probation else self.PRIO_CONNECTION
+        forward_match = parser.OFPMatch(
+            eth_type=ether_types.ETH_TYPE_IP, ip_proto=inet.IPPROTO_TCP,
+            ipv4_src=conn.client_ip, ipv4_dst=self.vip_ip,
+            tcp_src=conn.client_port, tcp_dst=self.vip_port,
+        )
+        actions = [
+            parser.OFPActionSetField(eth_dst=self.inventory.server_mac(node_id)),
+            parser.OFPActionSetField(ipv4_dst=self.inventory.server_ip(node_id)),
+            parser.OFPActionSetField(tcp_dst=self.node_port),
+            parser.OFPActionOutput(self._spine_port(cdp.id, new_spine)),
+        ]
+        ofproto = cdp.ofproto
+        self._install_output(cdp, self.TABLE_VIP, priority, forward_match, actions,
+                             cookie=self._cookie_for(node_id),
+                             meter_id=self._meter_for_node(cdp, node_id),
+                             command=ofproto.OFPFC_MODIFY_STRICT)
+        self._install_reverse_pin(conn.client_ip, conn.client_port, node_id, new_spine,
+                                  priority, 0, 0, command=ofproto.OFPFC_MODIFY_STRICT)
+        self.bus.publish('path_reroute', client_ip=conn.client_ip,
+                         client_port=conn.client_port, node=node_id,
+                         from_spine=old, to_spine=new_spine, reason=reason,
+                         install_ms=round((time.monotonic() - t0) * 1000.0, 3))
+        return True
+
+    def _te_on_ports(self, dpid: int, ports: List[Dict[str, Any]]) -> None:
+        hot = self.te.on_port_stats(dpid, ports)
+        if hot and self.te_cfg['rebalance'] and self.te_cfg['mode'] in ('load', 'full'):
+            for link in hot:
+                self._rebalance_link(link)
+
+    def _rebalance_link(self, link) -> None:
+        """A link stayed over util_threshold for rebalance_persist polls: move
+        its largest connections (by measured rate) to the best alternative,
+        one at a time, until the moved rate covers the excess. A per-connection
+        cooldown stops a connection being bounced back and forth."""
+        now = time.monotonic()
+        excess = (max(link.tx_bps, link.rx_bps)
+                  - self.te_cfg['util_threshold'] * link.capacity_bps)
+        moved_bps = 0.0
+        for conn in sorted(self.te.conns_on_link(link), key=lambda c: -c.rate_bps):
+            if moved_bps >= excess:
+                break
+            if conn.moved_at is not None and now - conn.moved_at < self.te_cfg['move_cooldown_s']:
+                continue
+            alt = self.path_selector.best_alternative(conn, exclude=link.spine)
+            if alt is None or self.te.path_util(alt, conn.client_leaf, conn.server_leaf) \
+                    >= self.te_cfg['util_threshold']:
+                continue
+            if self._resteer(conn, alt, f'congestion on {link.spine}-{link.leaf}'):
+                moved_bps += conn.rate_bps
+        link.hot_polls = 0
+
+    def _resteer_off(self, spine: str, reason: str) -> int:
+        """Move every live connection off `spine` (quarantine or a failure)."""
+        n = 0
+        for conn in self.te.conns_on(spine):
+            alt = self.path_selector.best_alternative(conn, exclude=spine)
+            if alt is not None and self._resteer(conn, alt, reason):
+                n += 1
+        return n
+
+    def _te_loop(self) -> None:
+        """Once per poll: forget connections older than their rules can live,
+        and publish the fabric snapshot the dashboard draws."""
+        max_age = float(self.flow_hard_timeout) + 5.0
+        while True:
+            hub.sleep(self.monitor_interval_s)
+            self.te.reap(max_age)
+            self.bus.publish('te_snapshot', **self.te.snapshot())
 
     def _cookie_for(self, node_id: str) -> int:
         return self._cookie_base | srv_index(node_id)
@@ -1567,7 +1791,16 @@ class TrustBalancerApp(app_manager.OSKenApp):
                 out_port=ofproto.OFPP_ANY, out_group=ofproto.OFPG_ANY,
                 match=parser.OFPMatch(),
             )
-            dp.send_msg(mod)
+            self._send_flow_mod(dp, mod)
+            if getattr(self, 'te', None) is not None:
+                # ...and its TE reverse pins (server leaf), by the server-index byte.
+                self._send_flow_mod(dp, parser.OFPFlowMod(
+                    datapath=dp, cookie=self.PATH_CONN_COOKIE_BASE | srv_index(node_id),
+                    cookie_mask=0xFF000000000000FF,
+                    table_id=self.TABLE_VIP, command=ofproto.OFPFC_DELETE,
+                    out_port=ofproto.OFPP_ANY, out_group=ofproto.OFPG_ANY,
+                    match=parser.OFPMatch(),
+                ))
             dpids.append(dp.id)
 
         # The deletes stop the controller *steering* traffic at the node, but
@@ -1622,7 +1855,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
                 parser.OFPMatch(eth_src=node_mac),
                 parser.OFPMatch(eth_dst=node_mac),
             ):
-                dp.send_msg(parser.OFPFlowMod(
+                self._send_flow_mod(dp, parser.OFPFlowMod(
                     datapath=dp, cookie=cookie, table_id=self.TABLE_VIP,
                     command=ofproto.OFPFC_ADD,
                     priority=self.PRIO_QUARANTINE_DROP,
@@ -1674,7 +1907,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
         for dp in list(self._datapaths.values()):
             parser = dp.ofproto_parser
             ofproto = dp.ofproto
-            dp.send_msg(parser.OFPFlowMod(
+            self._send_flow_mod(dp, parser.OFPFlowMod(
                 datapath=dp, cookie=cookie, cookie_mask=0xFFFFFFFFFFFFFFFF,
                 table_id=self.TABLE_VIP, command=ofproto.OFPFC_DELETE,
                 out_port=ofproto.OFPP_ANY, out_group=ofproto.OFPG_ANY,
@@ -1714,11 +1947,22 @@ class TrustBalancerApp(app_manager.OSKenApp):
         if not moved:
             return
 
-        # Fresh VIP pair on every switch, same as the drop rules: only the
-        # client's real ingress switch will ever match, the rest expire idle.
-        for dp in list(self._datapaths.values()):
+        if self.te is not None:
+            # Leaf-spine: the pair goes on the client's own leaf only (its
+            # output ports are that leaf's), with a fresh path to the new server.
             for client_ip, client_port in moved:
-                self._install_vip_pair(dp, client_ip, client_port, target)
+                self.te.drop(client_ip, client_port)
+                path = self._choose_path(client_ip, client_port, target)
+                cdp = self._leaf_dp(self.te.leaf_of_ip(client_ip))
+                if cdp is not None:
+                    self._install_vip_pair(cdp, client_ip, client_port, target,
+                                           spine=path.spine if path else None)
+        else:
+            # Fresh VIP pair on every switch, same as the drop rules: only the
+            # client's real ingress switch will ever match, the rest expire idle.
+            for dp in list(self._datapaths.values()):
+                for client_ip, client_port in moved:
+                    self._install_vip_pair(dp, client_ip, client_port, target)
 
         resteer_ms = (time.monotonic() - collapse_start) * 1000.0
         for client_ip, client_port in moved:
@@ -1746,6 +1990,9 @@ class TrustBalancerApp(app_manager.OSKenApp):
         Returns the node's new trust score, or None if this report can't be
         attributed to any known dispatch (stale, duplicate, or reaped)."""
         completed = self.state.complete_dispatch(client_ip, vip_src_port)
+        te = getattr(self, 'te', None)
+        if te is not None:
+            te.complete(client_ip, vip_src_port, ok=(status == 'success'))
         witness = getattr(self, 'witness', None)
         if completed is not None and witness is not None:
             witness.on_report(client_ip, vip_src_port, completed.node_id, device_id,
@@ -1938,12 +2185,11 @@ class TrustBalancerApp(app_manager.OSKenApp):
     def topology_graph(self) -> Dict[str, Any]:
         """The node/link graph the dashboard draws.
 
-        Derived from the same config and the same round-robin attachment rule
-        (`sw_idx = (j - 1) % n_edge`) that ZeroTrustTopo.build() in
-        simulation/topology.py uses to build the real Mininet network. Computed
-        from the shared config rather than read back off the switches so the
-        dashboard can draw the topology before any switch has connected -- but
-        it does mean this formula must track topology.py's if that ever changes.
+        Derived from simulation/fabric.py's build_fabric(cfg), the same
+        description ZeroTrustTopo.build() in simulation/topology.py builds the
+        real Mininet network from, so the two can't disagree on shape. Computed
+        from config rather than read back off the switches so the dashboard can
+        draw the topology before any switch has connected.
         """
         n_edge = self.cfg['simulation']['num_edge_nodes']
         n_iot = self.cfg['simulation']['num_iot_devices']
@@ -1997,10 +2243,29 @@ class TrustBalancerApp(app_manager.OSKenApp):
             iot_mal[m['device']] = 'spoof'
             iot_onset[m['device']] = float(m.get('start_s', 5.0))
 
+        fabric = build_fabric(self.cfg)
         nodes: List[Dict[str, Any]] = [
             {'id': 's0', 'kind': 'core_switch', 'dpid': 1, 'label': 's0 (core)'},
         ]
-        links: List[Dict[str, Any]] = []
+        # Leaf-spine: s0 is spine 1 and the extra spines join it in the core
+        # row. Tree graphs carry no 'role' key, so earlier recordings and
+        # their consumers are unchanged.
+        if fabric.kind != 'tree':
+            nodes[0].update(label='s0 (spine)', role='spine')
+            for sp in fabric.spines:
+                if sp.name != 's0':
+                    nodes.append({'id': sp.name, 'kind': 'core_switch', 'dpid': sp.dpid,
+                                  'label': f'{sp.name} (spine)', 'role': 'spine'})
+        links: List[Dict[str, Any]] = [
+            {'a': lk.a, 'b': lk.b, 'kind': lk.kind} for lk in fabric.links
+        ]
+        if fabric.kind != 'tree':
+            # The switch port at each end and the configured capacity, so the
+            # dashboard can colour each fabric link from the port counters
+            # (port_stats is keyed by dpid and port). Configured, not measured:
+            # the switch cannot report a tc-imposed rate (controller/port_stats.py).
+            for lk, f in zip(links, fabric.links):
+                lk.update(port_a=f.port_a, port_b=f.port_b, capacity_mbps=f.bw_mbps)
 
         from simulation.cpu_profiles import parse_profiles, parse_throttles
         hw_profiles = parse_profiles(self.cfg)
@@ -2047,11 +2312,8 @@ class TrustBalancerApp(app_manager.OSKenApp):
             # Phase 4 ground truth: this server runs a tampered agent image.
             if f'srv{i}' in tampered:
                 nodes[-1]['tampered'] = True
-            links.append({'a': f's{i}', 'b': f'srv{i}', 'kind': 'server_link'})
-            links.append({'a': 's0', 'b': f's{i}', 'kind': 'core_link'})
 
         for j in range(1, n_iot + 1):
-            sw_idx = (j - 1) % n_edge          # matches ZeroTrustTopo.build()
             nodes.append({
                 'id': f'iot{j}', 'kind': 'iot',
                 'ip': inventory.devices.get(f'iot{j}', ''),
@@ -2062,7 +2324,6 @@ class TrustBalancerApp(app_manager.OSKenApp):
                 'attack': iot_mal.get(f'iot{j}', 'none'),
                 'attack_start_s': iot_onset.get(f'iot{j}', 0.0),
             })
-            links.append({'a': f'iot{j}', 'b': f's{sw_idx + 1}', 'kind': 'iot_link'})
 
         # Attach the parameters the harness actually applied, where it has
         # reported them. A link with no reported entry keeps no delay_ms key at
@@ -2110,6 +2371,15 @@ class TrustBalancerApp(app_manager.OSKenApp):
             # Phase 6: whether the replicas re-verify trust records.
             **({'ledger_verify': True}
                if (self.cfg.get('ledger') or {}).get('verify') else {}),
+            # Leaf-spine only: which spine carries what. Path selection is not
+            # built yet, so every inter-leaf connection crosses the default
+            # spine; the dashboard draws packet paths through it.
+            **({'te': _te_graph_block(self.cfg, fabric)} if fabric.kind != 'tree' else {}),
+            # Network coding, only when the config has a `coding:` block: the
+            # real codec run on a task of the configured size, fragments
+            # spread over the spines (simulation/coding.py preview()).
+            **({'coding': _coding_preview(self.cfg, tuple(sp.name for sp in fabric.spines))}
+               if (self.cfg.get('coding') or {}) else {}),
             # The read-only second controller (controller/auditor.py), only
             # when configured: where the dashboard polls its verdicts.
             **({'auditor_url': auditor_status_url(self.cfg)}

@@ -1,0 +1,297 @@
+{
+ "_note": "SHA-256 of topology_graph() and the seeded Mininet build for every tree config, taken from commit 62179b1 (before the leaf-spine work). tests/test_tree_unchanged.py checks the tree network is still exactly what it was.",
+ "configs": {
+  "config/params.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_att_off_clean.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_att_off_tampered.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "81c4e7385ad75f3696b25edf06c37778336634fd6bdba5d51f06015e6882cf32"
+  },
+  "config/params_att_on_clean.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_att_on_runtime.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "dd879ade1e8f2173e1d9b6f1d6fb4fba6e38c9d82561ea932429ea3af1e3ca80"
+  },
+  "config/params_att_on_tampered.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "81c4e7385ad75f3696b25edf06c37778336634fd6bdba5d51f06015e6882cf32"
+  },
+  "config/params_attacks_demo.yaml": {
+   "build": "362e0ab347206aeeee82b2782e027a6ffd6a0e5abee2bff80da9b71a65de4c0e",
+   "graph": "ef8d3b3712f292f0b590fb7ad7d3382ea6c1719527d7f071a9023765edf80703"
+  },
+  "config/params_demo.yaml": {
+   "build": "1dacf1130ea5d7a54cb3aefee820a216479df80d19413467cdb1d34e78642c50",
+   "graph": "62502c3db4edd8d50c75b8ddd3741a7922518fc9092f23e50b9142703f93322c"
+  },
+  "config/params_flood_off.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bcde74218a335c202a3e4622b663bcb9caf09f2fe4894fa482ab797645c034b7"
+  },
+  "config/params_flood_on.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bcde74218a335c202a3e4622b663bcb9caf09f2fe4894fa482ab797645c034b7"
+  },
+  "config/params_hw_class.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "3b0cde7c510cadd7fb75e17f5dc68e0dc080642075dcd9bc672f95061cf79263"
+  },
+  "config/params_hw_fleet.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "3b0cde7c510cadd7fb75e17f5dc68e0dc080642075dcd9bc672f95061cf79263"
+  },
+  "config/params_hw_sybil_fast.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "9ca98e6b1e6a54408ae4cdcb887473dba282d9ff17191c937acb3dde871ec23a"
+  },
+  "config/params_hw_sybil_slow.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "3ebbe84433231e6842d19a907a7e527d01738fbaf9c02b47f3838c3697b9b369"
+  },
+  "config/params_hw_throttle10.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "a72c3abe054ff6ede2abb284dc25934a39a2955075c07e68585824ba98f9a320"
+  },
+  "config/params_hw_throttle25.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "d3c2458303f866f360a57461343dc7cfa91ca5635e6f1260262909308020b67a"
+  },
+  "config/params_liar_c_treat.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_liar_honest.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_liar_t_treat.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_liar_t_treat_slots.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_liarfix3_c_treat.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_liarfix3_honest.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_liarfix3_honest_verified.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_liarfix_c_treat.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_liarfix_honest.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_liarfix_honest_verified.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_liarfix_stealthy.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "7c6322616971a4bd1858366eed1215c2d7eaf0ef08737443891bcbcc14d65d23"
+  },
+  "config/params_liarfix_t_treat.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_liarfix_t_verified.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_lv_forge_evidence.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_lv_forge_score.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "99c24b0be1da7769b7048767d2c55371d563b17e3e903ec88f6532a07f43fd92"
+  },
+  "config/params_lv_honest.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "99c24b0be1da7769b7048767d2c55371d563b17e3e903ec88f6532a07f43fd92"
+  },
+  "config/params_lv_noverify.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_review_demo.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "ecf0bdffce46f13a26c012d84e92b185362e12dc29fe5b0173c7a2314e66a2d4"
+  },
+  "config/params_review_demo_forge.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "682e51afed34913c26d52da36189e33ed744f43e48033bc8eb8fb41a66d67986"
+  },
+  "config/params_ship_c_raw.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_ship_c_verified.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "1e975a32eeef9e1b3b2a99c8d85920f3a8d5846609b64b6838128f9b558461f4"
+  },
+  "config/params_stealthy_treat.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "7c6322616971a4bd1858366eed1215c2d7eaf0ef08737443891bcbcc14d65d23"
+  },
+  "config/params_trust_demo.yaml": {
+   "build": "362e0ab347206aeeee82b2782e027a6ffd6a0e5abee2bff80da9b71a65de4c0e",
+   "graph": "26b006671e5d6be3b040672a117dedc7061878f198bd07d7e9fb7d9152c0bc00"
+  },
+  "config/params_trust_full.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bcde74218a335c202a3e4622b663bcb9caf09f2fe4894fa482ab797645c034b7"
+  },
+  "config/params_trust_raft.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bcde74218a335c202a3e4622b663bcb9caf09f2fe4894fa482ab797645c034b7"
+  },
+  "config/params_trust_scoreonly.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bcde74218a335c202a3e4622b663bcb9caf09f2fe4894fa482ab797645c034b7"
+  },
+  "config/params_trust_throttle.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bcde74218a335c202a3e4622b663bcb9caf09f2fe4894fa482ab797645c034b7"
+  },
+  "config/params_wa_badmouth_act.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "68c8dc427c63c4c934e8598d17cbc1278eb87b0bd2a8b0a37f5ea9083cca0afe"
+  },
+  "config/params_wa_badmouth_observe.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "68c8dc427c63c4c934e8598d17cbc1278eb87b0bd2a8b0a37f5ea9083cca0afe"
+  },
+  "config/params_wa_control.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_wa_forge_act.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_wa_forge_observe.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_wh2_control_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_wh2_drop_act.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "0db5a06649e17b663620f1bb0830c031a1971b04fb64b0e9c08fea5f800eaf52"
+  },
+  "config/params_wh2_drop_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "0db5a06649e17b663620f1bb0830c031a1971b04fb64b0e9c08fea5f800eaf52"
+  },
+  "config/params_wh2_forge_act.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_wh2_forge_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_wh3_control_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_wh3_drop_act.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "0db5a06649e17b663620f1bb0830c031a1971b04fb64b0e9c08fea5f800eaf52"
+  },
+  "config/params_wh3_drop_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "0db5a06649e17b663620f1bb0830c031a1971b04fb64b0e9c08fea5f800eaf52"
+  },
+  "config/params_wh3_forge_act.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_wh3_forge_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_wh_control_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_wh_drop_act.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "0db5a06649e17b663620f1bb0830c031a1971b04fb64b0e9c08fea5f800eaf52"
+  },
+  "config/params_wh_drop_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "0db5a06649e17b663620f1bb0830c031a1971b04fb64b0e9c08fea5f800eaf52"
+  },
+  "config/params_wh_forge_act.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_wh_forge_hold.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "38b3971f8774f36d04ddb4d5fcfa0b467f40185c115f2b35d4a28ecf117a0eba"
+  },
+  "config/params_wit_badmouth.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "68c8dc427c63c4c934e8598d17cbc1278eb87b0bd2a8b0a37f5ea9083cca0afe"
+  },
+  "config/params_wit_collude.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "578f9f64f52fcdec4a8a876ab810c14bd82ee2ed5dfc4fd919943bff666910b0"
+  },
+  "config/params_wit_control.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_wit_drop.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "0db5a06649e17b663620f1bb0830c031a1971b04fb64b0e9c08fea5f800eaf52"
+  },
+  "config/params_wit_switch_hide.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "cf698fd578dd89f19ed3c8a076c7b83ab4aa198d68c09bd7355a36aac37a4cc5"
+  },
+  "config/params_witfix_badmouth.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "68c8dc427c63c4c934e8598d17cbc1278eb87b0bd2a8b0a37f5ea9083cca0afe"
+  },
+  "config/params_witfix_collude.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "578f9f64f52fcdec4a8a876ab810c14bd82ee2ed5dfc4fd919943bff666910b0"
+  },
+  "config/params_witfix_control.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "bd9cd344049b9db7b7553f2aef29e0d6df7d5c129004827ac407a6a8269cb9e8"
+  },
+  "config/params_witfix_drop.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "0db5a06649e17b663620f1bb0830c031a1971b04fb64b0e9c08fea5f800eaf52"
+  },
+  "config/params_witfix_switch_hide.yaml": {
+   "build": "ea437c680b03821f96d51152ececaf39afc7026c23423f16462b6050a8c403cf",
+   "graph": "cf698fd578dd89f19ed3c8a076c7b83ab4aa198d68c09bd7355a36aac37a4cc5"
+  }
+ }
+}

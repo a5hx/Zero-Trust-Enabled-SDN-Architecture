@@ -1,0 +1,313 @@
+"""Traffic engineering: te_state (links, connections, measurements),
+path_selector (which spine), and the controller's OpenFlow for both -- run
+against the real os-ken parser with mocked datapaths."""
+
+import random
+from collections import Counter
+from pathlib import Path
+from unittest import mock
+
+import pytest
+import yaml
+from os_ken.ofproto import ofproto_v1_3, ofproto_v1_3_parser
+
+from controller.path_selector import PathSelector
+from controller.te_state import (BAND_PROBATION, BAND_QUARANTINED, TEState, te_settings)
+from simulation.addressing import iot_ip, srv_ip
+from simulation.fabric import build_fabric
+
+OFP = ofproto_v1_3
+
+
+def _cfg(mode='full', spines=3, **te):
+    return {'simulation': {'num_edge_nodes': 4, 'num_iot_devices': 12, 'num_malicious': 0},
+            'topology': {'kind': 'leafspine', 'num_spines': spines, 'spine_link_mbps': 20},
+            'te': {'enabled': True, 'mode': mode, **te}}
+
+
+class Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def _te(mode='full', spines=3, **te):
+    cfg = _cfg(mode, spines, **te)
+    clock = Clock()
+    st = TEState(build_fabric(cfg), te_settings(cfg), clock=clock)
+    for sp in st.spines.values():
+        sp.connected = True
+    return st, clock
+
+
+# ------------------------------------------------------------ settings ---- #
+def test_settings_validate_and_mode_zeroes_weights():
+    assert te_settings({})['enabled'] is False
+    with pytest.raises(ValueError):
+        te_settings({'simulation': {}, 'te': {'enabled': True}})     # tree
+    with pytest.raises(ValueError):
+        te_settings({**_cfg(), 'te': {'mode': 'ospf'}})
+    assert te_settings(_cfg('load'))['weight_trust'] == 0.0
+    s = te_settings(_cfg('trust'))
+    assert s['weight_load'] == 0.0 and s['weight_latency'] == 0.0
+
+
+# ------------------------------------------------------------- te_state ---- #
+def test_links_and_port_mapping():
+    te, _ = _te()
+    assert len(te.links) == 3 * 4
+    l = te.links[('s5', 's2')]
+    assert te.link_for_port(l.spine_dpid, l.spine_port) is l
+    assert te.link_for_port(l.leaf_dpid, l.leaf_port) is l
+    assert l.capacity_bps == 20e6
+
+
+def test_port_stats_set_per_direction_util_and_clear_the_herd_guard():
+    te, _ = _te()
+    l = te.links[('s0', 's1')]
+    te.open(iot_ip(1), 5000, 'srv2', 's0')                # s1 -> s0 -> s2
+    assert l.pending_bps > 0 and l.util > 0
+    te.on_port_stats(l.spine_dpid, [{'port': l.spine_port, 'tx_bps': 4e6, 'rx_bps': 10e6}])
+    assert l.pending_bps == 0
+    assert l.measured_util == pytest.approx(0.5)          # max direction / capacity
+    # The leaf's end of the same link is not double-counted.
+    te.on_port_stats(l.leaf_dpid, [{'port': l.leaf_port, 'tx_bps': 1e9, 'rx_bps': 1e9}])
+    assert l.measured_util == pytest.approx(0.5)
+
+
+def test_hot_links_need_persistence():
+    te, _ = _te(rebalance_persist=3)
+    l = te.links[('s5', 's3')]
+    port = [{'port': l.spine_port, 'tx_bps': 19e6, 'rx_bps': 0}]
+    assert te.on_port_stats(l.spine_dpid, port) == []
+    assert te.on_port_stats(l.spine_dpid, port) == []
+    assert te.on_port_stats(l.spine_dpid, port) == [l]
+    te.on_port_stats(l.spine_dpid, [{'port': l.spine_port, 'tx_bps': 0, 'rx_bps': 0}])
+    assert l.hot_polls == 0
+
+
+def test_connection_lifecycle_outcomes_and_reap():
+    te, clock = _te()
+    te.open(iot_ip(1), 1, 'srv2', 's5')
+    te.open(iot_ip(2), 2, 'srv2', None)                   # iot2 sits on s2: local
+    assert te.conns[(iot_ip(1), 1)].client_leaf == 's1'
+    te.complete(iot_ip(1), 1, ok=False)
+    te.complete(iot_ip(2), 2, ok=True)
+    assert list(te.outcomes['s5'])[-1][1] is False and len(te.outcomes_local) == 1
+    te.open(iot_ip(3), 3, 'srv1', 's6')
+    clock.t += 100
+    assert te.reap(35) == 1 and not te.conns
+    assert te.drop('x', 1) is None
+
+
+def test_connection_rate_from_its_own_rules():
+    te, clock = _te()
+    te.open(iot_ip(1), 7, 'srv2', 's5')
+    rules = [{'match': {'ipv4_src': iot_ip(1), 'tcp_src': 7}, 'bytes': 1000},
+             {'match': {'ipv4_dst': iot_ip(1), 'tcp_dst': 7}, 'bytes': 500}]
+    te.on_conn_counters(rules[:1], 2)
+    te.on_conn_counters(rules[1:], 3)
+    clock.t += 1.0
+    te.on_conn_counters([{**rules[0], 'bytes': 2000}], 2)
+    assert te.conns[(iot_ip(1), 7)].rate_bps == pytest.approx(8000)
+
+
+def test_snapshot_metrics():
+    te, _ = _te()
+    for sp, bps in (('s0', 6e6), ('s5', 2e6), ('s6', 0)):
+        l = te.links[(sp, 's1')]
+        te.on_port_stats(l.spine_dpid, [{'port': l.spine_port, 'tx_bps': bps, 'rx_bps': 0}])
+    snap = te.snapshot()
+    assert snap['mlu'] == pytest.approx(0.3)
+    loads = [6e6, 2e6, 0]
+    assert snap['jain'] == pytest.approx(sum(loads) ** 2 / (3 * sum(x * x for x in loads)), abs=1e-3)
+    assert {s['spine'] for s in snap['spines']} == {'s0', 's5', 's6'}
+
+
+# -------------------------------------------------------- path_selector ---- #
+def _choose(sel, j=1, port=1000, srv=3):
+    cl = sel.te.leaf_of_ip(iot_ip(j))
+    return sel.choose(iot_ip(j), port, srv_ip(srv), 8000, cl, f's{srv}')
+
+
+def test_same_leaf_needs_no_spine():
+    te, _ = _te()
+    c = PathSelector(te).choose(iot_ip(1), 1, srv_ip(1), 8000, 's1', 's1')
+    assert (c.spine, c.kind) == (None, 'local')
+
+
+def test_static_uses_s0_and_fails_over_only_when_down():
+    te, _ = _te('static')
+    sel = PathSelector(te)
+    assert _choose(sel).spine == 's0'
+    te.links[('s0', 's1')].up = False
+    assert _choose(sel).spine in ('s5', 's6')
+
+
+def test_ecmp_is_a_stable_hash_spread_over_up_spines_blind_to_trust():
+    te, _ = _te('ecmp')
+    sel = PathSelector(te)
+    picks = [_choose(sel, port=p).spine for p in range(3000)]
+    assert picks == [_choose(sel, port=p).spine for p in range(3000)]
+    counts = Counter(picks)
+    assert set(counts) == {'s0', 's5', 's6'} and min(counts.values()) > 800
+    te.spines['s5'].band = BAND_QUARANTINED
+    assert 's5' in {_choose(sel, port=p).spine for p in range(300)}   # blind to trust
+    te.spines['s6'].connected = False
+    assert 's6' not in {_choose(sel, port=p).spine for p in range(300)}
+
+
+def test_full_avoids_a_loaded_spine_and_never_picks_a_quarantined_one():
+    te, _ = _te('full', epsilon=0.0)
+    sel = PathSelector(te, random.Random(1))
+    for leaf in ('s1', 's3'):
+        l = te.links[('s5', leaf)]
+        te.on_port_stats(l.spine_dpid, [{'port': l.spine_port, 'tx_bps': 18e6, 'rx_bps': 0}])
+    te.spines['s6'].band = BAND_QUARANTINED
+    picks = Counter(_choose(sel, port=p).spine for p in range(200))
+    assert picks['s6'] == 0
+    assert picks['s0'] > picks['s5']
+
+
+def test_herd_guard_spreads_a_burst_within_one_poll():
+    te, _ = _te('full', epsilon=0.0, expected_conn_kbps=2000)
+    sel = PathSelector(te, random.Random(2))
+    picks = []
+    for p in range(30):
+        c = _choose(sel, port=p)
+        te.open(iot_ip(1), p, 'srv3', c.spine)
+        picks.append(c.spine)
+    assert len(set(picks)) == 3
+
+
+def test_probation_spine_gets_only_trials():
+    te, _ = _te('full', epsilon=0.0, probation_fraction=0.1)
+    te.spines['s5'].band = BAND_PROBATION
+    sel = PathSelector(te, random.Random(3))
+    cs = [_choose(sel, port=p) for p in range(2000)]
+    on = [c for c in cs if c.spine == 's5']
+    assert on and all(c.trial for c in on)
+    assert 0.05 < len(on) / len(cs) < 0.15
+
+
+def test_all_quarantined_still_routes_on_the_least_bad_path():
+    te, _ = _te('full')
+    for sp in te.spines.values():
+        sp.band = BAND_QUARANTINED
+    c = _choose(PathSelector(te))
+    assert c.spine is not None and 'least-bad' in c.reason
+
+
+def test_no_spine_with_both_links_up():
+    te, _ = _te('full')
+    for sp in te.spines:
+        te.links[(sp, 's3')].up = False
+    assert _choose(PathSelector(te)).kind == 'none'
+
+
+# ----------------------------------------------------------- controller ---- #
+def _dp(dpid):
+    dp = mock.Mock()
+    dp.id = dpid
+    dp.ofproto = ofproto_v1_3
+    dp.ofproto_parser = ofproto_v1_3_parser
+    return dp
+
+
+@pytest.fixture()
+def app(tmp_path, monkeypatch):
+    cfg = yaml.safe_load(Path('config/params_leafspine_smoke.yaml').read_text())
+    cfg['controller']['dashboard'] = {'enabled': False}
+    cfg['te']['epsilon'] = 0.0
+    p = tmp_path / 'p.yaml'
+    p.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setenv('ZTSDN_CONFIG', str(p))
+    from controller.trust_balancer import TrustBalancerApp
+    a = TrustBalancerApp()
+    a._datapaths = {sw.dpid: _dp(sw.dpid) for sw in a.fabric.switches}
+    for sp in a.te.spines.values():
+        sp.connected = True
+    return a
+
+
+def _mods(dp):
+    return [c.args[0] for c in dp.send_msg.call_args_list
+            if isinstance(c.args[0], ofproto_v1_3_parser.OFPFlowMod)]
+
+
+def _outputs(mod):
+    return [a.port for i in mod.instructions for a in getattr(i, 'actions', [])
+            if isinstance(a, ofproto_v1_3_parser.OFPActionOutput)]
+
+
+def test_connection_is_pinned_to_its_spine_in_both_directions(app):
+    cdp, sdp = app._datapaths[2], app._datapaths[4]           # s1 (iot1), s3 (srv3)
+    path = app._choose_path(iot_ip(1), 40000, 'srv3')
+    assert path.kind == 'fabric'
+    app._install_vip_pair(cdp, iot_ip(1), 40000, 'srv3', spine=path.spine)
+
+    fwd = next(m for m in _mods(cdp) if dict(m.match.items()).get('tcp_src') == 40000)
+    assert _outputs(fwd) == [app.fabric.port_toward('s1', path.spine)]
+    assert not any(isinstance(i, ofproto_v1_3_parser.OFPInstructionGotoTable)
+                   for i in fwd.instructions)
+    assert fwd.cookie == app._cookie_for('srv3')            # witness still sees it
+
+    (pin,) = _mods(sdp)
+    m = dict(pin.match.items())
+    assert (m['ipv4_src'], m['ipv4_dst'], m['tcp_dst']) == (srv_ip(3), iot_ip(1), 40000)
+    assert _outputs(pin) == [app.fabric.port_toward('s3', path.spine)]
+    assert pin.cookie == app.PATH_CONN_COOKIE_BASE | 3
+    assert app.te.conns[(iot_ip(1), 40000)].spine == path.spine
+
+
+def test_resteer_modifies_both_rules_in_place(app):
+    cdp, sdp = app._datapaths[2], app._datapaths[4]
+    app.te.open(iot_ip(1), 41000, 'srv3', 's0')
+    conn = app.te.conns[(iot_ip(1), 41000)]
+    assert app._resteer(conn, 's6', 'test')
+    (fwd,) = _mods(cdp)
+    (pin,) = _mods(sdp)
+    for mod, leaf in ((fwd, 's1'), (pin, 's3')):
+        assert mod.command == OFP.OFPFC_MODIFY_STRICT       # counters survive
+        assert _outputs(mod) == [app.fabric.port_toward(leaf, 's6')]
+    assert conn.spine == 's6' and conn.moves == 1
+
+
+def test_resteer_off_a_spine_moves_every_connection(app):
+    for p in range(5):
+        app.te.open(iot_ip(1), 42000 + p, 'srv3', 's5')
+    assert app._resteer_off('s5', 'quarantine') == 5
+    assert not app.te.conns_on('s5')
+
+
+def test_same_leaf_connection_keeps_the_table_1_path(app):
+    cdp = app._datapaths[2]
+    path = app._choose_path(iot_ip(1), 43000, 'srv1')
+    assert path.kind == 'local'
+    app._install_vip_pair(cdp, iot_ip(1), 43000, 'srv1', spine=path.spine)
+    fwd = next(m for m in _mods(cdp) if dict(m.match.items()).get('tcp_src') == 43000)
+    assert any(isinstance(i, ofproto_v1_3_parser.OFPInstructionGotoTable)
+               for i in fwd.instructions)
+
+
+def test_quarantine_also_deletes_the_servers_reverse_pins(app):
+    app.state.choose_edge_node = lambda: None
+    app._on_trust_collapse('srv3')
+    deletes = [m for dp in app._datapaths.values() for m in _mods(dp)
+               if m.command == OFP.OFPFC_DELETE and m.cookie & 0xFF00000000000000
+               == app.PATH_CONN_COOKIE_BASE]
+    assert deletes and all(m.cookie & 0xFF == 3 and m.cookie_mask == 0xFF000000000000FF
+                           for m in deletes)
+
+
+def test_tree_configs_have_no_te(tmp_path, monkeypatch):
+    cfg = yaml.safe_load(Path('config/params_trust_demo.yaml').read_text())
+    cfg['controller']['dashboard'] = {'enabled': False}
+    p = tmp_path / 'p.yaml'
+    p.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setenv('ZTSDN_CONFIG', str(p))
+    from controller.trust_balancer import TrustBalancerApp
+    a = TrustBalancerApp()
+    assert a.te is None and a._choose_path(iot_ip(1), 1, 'srv2') is None

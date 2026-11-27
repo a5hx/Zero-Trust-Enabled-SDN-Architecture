@@ -1,0 +1,434 @@
+"""Traffic-engineering state for the leaf-spine fabric: links, spines,
+connections. Pure bookkeeping -- no OpenFlow, no I/O -- so it is tested on its
+own; TrustBalancerApp feeds it switch counters and routing decisions.
+
+What it holds
+-------------
+* **Fabric links** (one per leaf-spine pair): configured capacity, up/down,
+  and the measured rate per direction from OFPPortStats at the spine's end of
+  the link. Utilisation is max(tx, rx) / configured capacity -- per direction,
+  because the link is full duplex. Configured, not measured, capacity: the
+  switch cannot report a tc-imposed rate (controller/port_stats.py).
+* **A herd guard.** Port counters refresh once per poll. Between polls every
+  new connection would see the same "idle" spine and pile onto it, so each
+  decision adds an expected per-connection rate to the links it will use, and
+  that pending load is cleared when the link's next measurement arrives
+  (which by then includes the real traffic).
+* **Spines**: connected or not, trust (T_switch), band, quarantine state.
+* **Connections** (client ip, client port): server, both leaves, the spine it
+  rides (None = same leaf), measured rate, when it was opened or last moved.
+  The single source for "who is on which spine" -- the dashboard, re-steering
+  and the per-hop witness all read it.
+* **Outcome history per spine** from client reports, for the dashboard and for
+  the outcome-based fallback witness.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
+
+from simulation.fabric import LEAFSPINE, Fabric, topology_settings
+
+MODES = ('static', 'ecmp', 'load', 'trust', 'full')
+
+DEFAULTS: Dict[str, Any] = {
+    'enabled': False,
+    'mode': 'full',
+    'weight_load': 0.5,
+    'weight_trust': 0.4,
+    'weight_latency': 0.1,
+    'd_choices': 2,
+    'epsilon': 0.05,
+    'util_threshold': 0.8,
+    'expected_conn_kbps': 64.0,
+    'initial_switch_trust': 1.0,
+    'rebalance': True,
+    'rebalance_persist': 3,
+    'move_cooldown_s': 10.0,
+    'fast_failover': False,
+    'probe_interval_s': 2.0,
+    'switch_isolation_threshold': 0.3,
+    'switch_suspect_threshold': 0.6,
+    'witness_windows': 3,
+    'witness_min_packets': 20,
+    'witness_loss_ratio': 0.2,
+    'switch_trust_decay': 0.7,
+    'probation_fraction': 0.05,
+    'release_windows': 3,
+}
+
+BAND_FULL, BAND_SUSPECT, BAND_QUARANTINED, BAND_PROBATION = (
+    'full', 'suspect', 'quarantined', 'probation')
+
+
+def te_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """The `te:` block over DEFAULTS, validated. TE needs the leaf-spine
+    fabric: on a tree there is exactly one path and nothing to engineer."""
+    s = dict(DEFAULTS)
+    s.update((cfg or {}).get('te') or {})
+    if s['mode'] not in MODES:
+        raise ValueError(f"te.mode must be one of {MODES}, got {s['mode']!r}")
+    if s['enabled'] and topology_settings(cfg)['kind'] != LEAFSPINE:
+        raise ValueError('te.enabled needs topology.kind: leafspine')
+    for k in ('weight_load', 'weight_trust', 'weight_latency', 'epsilon', 'util_threshold',
+              'expected_conn_kbps', 'initial_switch_trust', 'move_cooldown_s',
+              'probe_interval_s', 'switch_isolation_threshold', 'switch_suspect_threshold',
+              'witness_loss_ratio', 'switch_trust_decay', 'probation_fraction'):
+        s[k] = float(s[k])
+    for k in ('d_choices', 'rebalance_persist', 'witness_windows', 'witness_min_packets',
+              'release_windows'):
+        s[k] = int(s[k])
+    if s['mode'] == 'load':
+        s['weight_trust'] = 0.0
+    elif s['mode'] == 'trust':
+        s['weight_load'] = 0.0
+        s['weight_latency'] = 0.0
+    return s
+
+
+@dataclass
+class FabricLink:
+    spine: str
+    leaf: str
+    spine_dpid: int
+    spine_port: int
+    leaf_dpid: int
+    leaf_port: int
+    capacity_bps: float
+    up: bool = True
+    tx_bps: float = 0.0          # spine -> leaf, measured at the spine port
+    rx_bps: float = 0.0          # leaf -> spine
+    measured_at: Optional[float] = None
+    pending_bps: float = 0.0     # herd guard, cleared by the next measurement
+    hot_polls: int = 0           # consecutive polls above util_threshold
+
+    @property
+    def key(self) -> Tuple[str, str]:
+        return (self.spine, self.leaf)
+
+    @property
+    def measured_util(self) -> float:
+        return max(self.tx_bps, self.rx_bps) / self.capacity_bps if self.capacity_bps else 0.0
+
+    @property
+    def util(self) -> float:
+        """Measured utilisation plus the herd guard's pending estimate."""
+        if not self.capacity_bps:
+            return 0.0
+        return (max(self.tx_bps, self.rx_bps) + self.pending_bps) / self.capacity_bps
+
+
+@dataclass
+class Conn:
+    client_ip: str
+    client_port: int
+    server: str
+    client_leaf: str
+    server_leaf: str
+    spine: Optional[str]          # None: client and server share a leaf
+    opened: float
+    probation: bool = False
+    moved_at: Optional[float] = None
+    moves: int = 0
+    rate_bps: float = 0.0
+
+    @property
+    def key(self) -> Tuple[str, int]:
+        return (self.client_ip, self.client_port)
+
+
+@dataclass
+class SpineState:
+    name: str
+    dpid: int
+    connected: bool = False
+    trust: float = 1.0
+    band: str = BAND_FULL
+    quarantined_at: Optional[float] = None
+    verdict: Optional[Dict[str, Any]] = None
+
+
+class TEState:
+    def __init__(self, fabric: Fabric, settings: Dict[str, Any], clock=time.monotonic) -> None:
+        self.fabric = fabric
+        self.settings = settings
+        self._clock = clock
+        self._lock = threading.RLock()
+        self.default_spine = 's0'
+        self.spines: Dict[str, SpineState] = {
+            s.name: SpineState(s.name, s.dpid, trust=settings['initial_switch_trust'])
+            for s in fabric.spines
+        }
+        self.links: Dict[Tuple[str, str], FabricLink] = {}
+        self._by_port: Dict[Tuple[int, int], Tuple[str, str]] = {}
+        for lk in fabric.links:
+            if lk.kind not in ('spine_link', 'core_link'):
+                continue
+            sp, lf = fabric.switch(lk.a), fabric.switch(lk.b)
+            fl = FabricLink(sp.name, lf.name, sp.dpid, lk.port_a, lf.dpid, lk.port_b,
+                            lk.bw_mbps * 1e6)
+            self.links[fl.key] = fl
+            self._by_port[(sp.dpid, lk.port_a)] = fl.key
+            self._by_port[(lf.dpid, lk.port_b)] = fl.key
+        self._leaf_of_ip = {h.ip: h.leaf for h in fabric.hosts}
+        self._leaf_of_host = {h.name: h.leaf for h in fabric.hosts}
+        self.conns: Dict[Tuple[str, int], Conn] = {}
+        self._rule_bytes: Dict[Tuple[int, Tuple[str, int], str], Tuple[int, float]] = {}
+        # (t, spine or None) for path share; (t, ms) for decision latency.
+        self.decisions: Deque[Tuple[float, Optional[str]]] = deque(maxlen=5000)
+        self.decision_ms: Deque[float] = deque(maxlen=2000)
+        self.reroutes: Deque[Tuple[float, str, str, str]] = deque(maxlen=2000)
+        # spine -> deque of (t, ok)
+        self.outcomes: Dict[str, Deque[Tuple[float, bool]]] = {
+            s: deque(maxlen=2000) for s in self.spines}
+        self.outcomes_local: Deque[Tuple[float, bool]] = deque(maxlen=2000)
+        self.probe_rtt: Dict[Tuple[str, str, str], Tuple[float, float]] = {}
+        self.probe_hist: Dict[Tuple[str, str, str], Deque[bool]] = {}
+
+    # ---------------------------------------------------------- lookups -- #
+    def leaf_of_ip(self, ip: str) -> Optional[str]:
+        return self._leaf_of_ip.get(ip)
+
+    def leaf_of_host(self, name: str) -> Optional[str]:
+        return self._leaf_of_host.get(name)
+
+    def link_for_port(self, dpid: int, port: int) -> Optional[FabricLink]:
+        key = self._by_port.get((dpid, port))
+        return self.links.get(key) if key else None
+
+    def spine_by_dpid(self, dpid: int) -> Optional[SpineState]:
+        return next((s for s in self.spines.values() if s.dpid == dpid), None)
+
+    def path_links(self, spine: str, client_leaf: str, server_leaf: str) -> List[FabricLink]:
+        return [self.links[(spine, client_leaf)], self.links[(spine, server_leaf)]]
+
+    def path_up(self, spine: str, client_leaf: str, server_leaf: str) -> bool:
+        sp = self.spines[spine]
+        return sp.connected and all(l.up for l in self.path_links(spine, client_leaf, server_leaf))
+
+    def path_util(self, spine: str, client_leaf: str, server_leaf: str) -> float:
+        return max(l.util for l in self.path_links(spine, client_leaf, server_leaf))
+
+    # Path latency from the controller's probes (Phase 5): keyed on the spine
+    # and the UNORDERED leaf pair, since paths are symmetric.
+    @staticmethod
+    def _pkey(spine: str, a: str, b: str) -> Tuple[str, str, str]:
+        return (spine,) + tuple(sorted((a, b)))  # type: ignore[return-value]
+
+    def path_latency(self, spine: str, a: str, b: str) -> Optional[float]:
+        rec = self.probe_rtt.get(self._pkey(spine, a, b))
+        return rec[0] if rec else None
+
+    def record_probe(self, spine: str, a: str, b: str, rtt_ms: Optional[float]) -> None:
+        """One probe's outcome: an RTT, or None for a probe that never came back.
+        Keeps an EMA of the RTT and a rolling loss ratio per path."""
+        with self._lock:
+            k = self._pkey(spine, a, b)
+            hist = self.probe_hist.setdefault(k, deque(maxlen=20))
+            hist.append(rtt_ms is not None)
+            if rtt_ms is not None:
+                prev = self.probe_rtt.get(k)
+                ema = rtt_ms if prev is None else 0.7 * prev[0] + 0.3 * rtt_ms
+                self.probe_rtt[k] = (ema, self._clock())
+
+    def probe_loss(self, spine: str) -> Optional[float]:
+        with self._lock:
+            hs = [ok for k, h in self.probe_hist.items() if k[0] == spine for ok in h]
+            return round(1.0 - sum(hs) / len(hs), 4) if hs else None
+
+    def spine_rtt(self, spine: str) -> Optional[float]:
+        with self._lock:
+            v = [r[0] for k, r in self.probe_rtt.items() if k[0] == spine]
+            return round(sum(v) / len(v), 3) if v else None
+
+    # -------------------------------------------------------- lifecycle -- #
+    def open(self, client_ip: str, client_port: int, server: str, spine: Optional[str],
+             probation: bool = False, decision_ms: Optional[float] = None) -> Conn:
+        t = self._clock()
+        with self._lock:
+            cl = self.leaf_of_ip(client_ip)
+            sl = self.leaf_of_host(server)
+            conn = Conn(client_ip, client_port, server, cl, sl, spine, t, probation)
+            self.conns[conn.key] = conn
+            self.decisions.append((t, spine))
+            if decision_ms is not None:
+                self.decision_ms.append(decision_ms)
+            if spine is not None:
+                est = self.settings['expected_conn_kbps'] * 1e3
+                for l in self.path_links(spine, cl, sl):
+                    l.pending_bps += est
+            return conn
+
+    def complete(self, client_ip: str, client_port: int, ok: bool) -> Optional[Conn]:
+        t = self._clock()
+        with self._lock:
+            conn = self.conns.pop((client_ip, client_port), None)
+            if conn is None:
+                return None
+            if conn.spine is None:
+                self.outcomes_local.append((t, ok))
+            else:
+                self.outcomes[conn.spine].append((t, ok))
+            return conn
+
+    def drop(self, client_ip: str, client_port: int) -> Optional[Conn]:
+        """Forget a connection without recording an outcome against its spine
+        (e.g. its server was quarantined: the path is not to blame)."""
+        with self._lock:
+            return self.conns.pop((client_ip, client_port), None)
+
+    def move(self, key: Tuple[str, int], spine: str, reason: str) -> Optional[Conn]:
+        t = self._clock()
+        with self._lock:
+            conn = self.conns.get(key)
+            if conn is None or conn.spine == spine:
+                return None
+            old = conn.spine
+            conn.spine, conn.moved_at = spine, t
+            conn.moves += 1
+            self.reroutes.append((t, old or '', spine, reason))
+            return conn
+
+    def reap(self, max_age_s: float) -> int:
+        t = self._clock()
+        with self._lock:
+            stale = [k for k, c in self.conns.items() if t - c.opened > max_age_s]
+            for k in stale:
+                del self.conns[k]
+            return len(stale)
+
+    def conns_on(self, spine: str) -> List[Conn]:
+        with self._lock:
+            return [c for c in self.conns.values() if c.spine == spine]
+
+    def conns_on_link(self, link: FabricLink) -> List[Conn]:
+        with self._lock:
+            return [c for c in self.conns.values() if c.spine == link.spine
+                    and link.leaf in (c.client_leaf, c.server_leaf)]
+
+    # ----------------------------------------------------- measurements -- #
+    def on_port_stats(self, dpid: int, ports: Iterable[Dict[str, Any]]) -> List[FabricLink]:
+        """Measured rates at the SPINE end of each fabric link (tx = toward the
+        leaf). Returns the links that crossed util_threshold for
+        `rebalance_persist` polls in a row (candidates for rebalancing)."""
+        t = self._clock()
+        hot: List[FabricLink] = []
+        with self._lock:
+            for p in ports:
+                key = self._by_port.get((dpid, p['port']))
+                if key is None:
+                    continue
+                link = self.links[key]
+                if link.spine_dpid != dpid:
+                    continue
+                link.tx_bps, link.rx_bps = float(p['tx_bps']), float(p['rx_bps'])
+                link.measured_at = t
+                link.pending_bps = 0.0
+                if link.measured_util >= self.settings['util_threshold']:
+                    link.hot_polls += 1
+                    if link.hot_polls >= self.settings['rebalance_persist']:
+                        hot.append(link)
+                else:
+                    link.hot_polls = 0
+        return hot
+
+    def on_conn_counters(self, rules: Iterable[Dict[str, Any]], dpid: int) -> None:
+        """Per-connection rate from the connection's own rules: the forward
+        rewrite on the client leaf (ipv4_src=client, tcp_src=port) and the
+        reverse pin on the server leaf (ipv4_dst=client, tcp_dst=port).
+        `rules` carry match (dict) and bytes."""
+        t = self._clock()
+        with self._lock:
+            per_conn: Dict[Tuple[str, int], float] = {}
+            for r in rules:
+                m = r.get('match') or {}
+                if 'tcp_src' in m and 'ipv4_src' in m and (m['ipv4_src'], m['tcp_src']) in self.conns:
+                    key, tag = (m['ipv4_src'], int(m['tcp_src'])), 'f'
+                elif 'tcp_dst' in m and 'ipv4_dst' in m and (m['ipv4_dst'], m['tcp_dst']) in self.conns:
+                    key, tag = (m['ipv4_dst'], int(m['tcp_dst'])), 'r'
+                else:
+                    continue
+                rk = (dpid, key, tag)
+                prev = self._rule_bytes.get(rk)
+                self._rule_bytes[rk] = (int(r['bytes']), t)
+                if prev is not None and t > prev[1] and r['bytes'] >= prev[0]:
+                    per_conn[key] = per_conn.get(key, 0.0) + (r['bytes'] - prev[0]) * 8 / (t - prev[1])
+            for key, bps in per_conn.items():
+                self.conns[key].rate_bps = bps
+            if len(self._rule_bytes) > 20000:
+                self._rule_bytes.clear()
+
+    def set_port_up(self, dpid: int, port: int, up: bool) -> Optional[FabricLink]:
+        with self._lock:
+            link = self.link_for_port(dpid, port)
+            if link is None or link.up == up:
+                return None
+            link.up = up
+            return link
+
+    def set_spine_connected(self, dpid: int, connected: bool) -> Optional[SpineState]:
+        with self._lock:
+            sp = self.spine_by_dpid(dpid)
+            if sp is None or sp.connected == connected:
+                return None
+            sp.connected = connected
+            return sp
+
+    # ------------------------------------------------------------ views -- #
+    def snapshot(self, window_s: float = 30.0) -> Dict[str, Any]:
+        t = self._clock()
+        with self._lock:
+            recent = [s for (ts, s) in self.decisions if t - ts <= window_s]
+            fabric_recent = [s for s in recent if s is not None]
+            spines = []
+            loads = []
+            for name, sp in self.spines.items():
+                links = [l for l in self.links.values() if l.spine == name]
+                bps = sum(l.tx_bps + l.rx_bps for l in links)
+                loads.append(bps)
+                outs = [ok for (ts, ok) in self.outcomes[name] if t - ts <= window_s]
+                spines.append({
+                    'spine': name, 'dpid': sp.dpid, 'connected': sp.connected,
+                    'trust': round(sp.trust, 4), 'band': sp.band,
+                    'conns': sum(1 for c in self.conns.values() if c.spine == name),
+                    'bps': round(bps, 1),
+                    'max_util': round(max((l.measured_util for l in links), default=0.0), 5),
+                    'links_up': sum(1 for l in links if l.up), 'links': len(links),
+                    'share': round(fabric_recent.count(name) / len(fabric_recent), 4)
+                    if fabric_recent else 0.0,
+                    'tasks': len(outs),
+                    'task_success': round(sum(outs) / len(outs), 4) if outs else None,
+                    'verdict': sp.verdict,
+                    'rtt_ms': self.spine_rtt(name),
+                    'probe_loss': self.probe_loss(name),
+                })
+            n = len(loads)
+            tot = sum(loads)
+            sq = sum(x * x for x in loads)
+            jain = round(tot * tot / (n * sq), 4) if sq > 0 else None
+            mlu = max((l.measured_util for l in self.links.values()), default=0.0)
+            dms = sorted(self.decision_ms)
+            reroutes = [r for r in self.reroutes if t - r[0] <= 60.0]
+            return {
+                'mode': self.settings['mode'],
+                'spines': spines,
+                'links': [{
+                    'spine': l.spine, 'leaf': l.leaf, 'up': l.up,
+                    'tx_bps': round(l.tx_bps, 1), 'rx_bps': round(l.rx_bps, 1),
+                    'util': round(l.measured_util, 5),
+                    'capacity_mbps': l.capacity_bps / 1e6,
+                } for l in self.links.values()],
+                'conns': len(self.conns),
+                'conns_local': sum(1 for c in self.conns.values() if c.spine is None),
+                'mlu': round(mlu, 5),
+                'jain': jain,
+                'paths_in_use': sum(1 for s in spines if s['conns'] > 0),
+                'reroutes_per_min': len(reroutes),
+                'decision_ms_mean': round(sum(dms) / len(dms), 3) if dms else None,
+                'decision_ms_p95': round(dms[int(0.95 * (len(dms) - 1))], 3) if dms else None,
+                'local_share': round(recent.count(None) / len(recent), 4) if recent else 0.0,
+            }

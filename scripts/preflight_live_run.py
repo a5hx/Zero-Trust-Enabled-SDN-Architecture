@@ -163,6 +163,99 @@ def check_inventory(cfg: dict) -> None:
         warn("inventory.devices is empty -- every identity falls back to trust-on-first-use")
 
 
+def check_topology(cfg: dict) -> None:
+    """The fabric must be one the controller can forward on without flooding.
+
+    A leaf-spine fabric has loops: any flooding forwarder storms on it. Only
+    PathForwarding (controller/forwarding.py) is safe there, so check the
+    controller would really pick it, not merely that the config says leafspine.
+    Switch fail modes are checked by simulation/topology.py once the switches
+    exist (_check_fail_modes); there are none to ask before the run.
+    """
+    from simulation.fabric import LEAFSPINE, build_fabric, topology_settings
+
+    print("==> Topology")
+    try:
+        settings = topology_settings(cfg)
+        fab = build_fabric(cfg)
+    except (ValueError, KeyError) as exc:
+        bad(f"topology does not build: {exc}")
+        return
+    if settings['kind'] != LEAFSPINE:
+        if (cfg.get('te') or {}).get('enabled'):
+            bad("te.enabled needs topology.kind: leafspine (a tree has one path)")
+        ok(f"tree: s0 + {len(fab.leaves)} edge switches, MAC learning (unchanged)")
+        return
+    try:
+        from controller.forwarding import PathForwarding, build_forwarding
+        fwd = build_forwarding(cfg, lambda dp, mod: None, fab)
+    except ImportError as exc:
+        warn(f"cannot import the controller's forwarding to check it ({exc})")
+        return
+    if not isinstance(fwd, PathForwarding):
+        bad(f"leafspine config but the controller would use {type(fwd).__name__}, "
+            f"which floods -- a broadcast storm on the spine loops")
+        return
+    dpids = [s.dpid for s in fab.switches]
+    if len(set(dpids)) != len(dpids) or 0 in dpids:
+        bad(f"switch dpids must be distinct and nonzero: {dpids}")
+    missing = [(sw.name, mac) for sw in fab.switches
+               for mac, port in fwd.rules_for(sw.name).items() if port is None]
+    if missing:
+        bad(f"hosts with no forwarding rule: {missing[:5]}")
+    ok(f"leafspine: {len(fab.spines)} spines ({', '.join(s.name for s in fab.spines)}) x "
+       f"{len(fab.leaves)} leaves, PathForwarding (proxy ARP, no flooding)")
+    if (cfg.get('inventory') or {}):
+        warn("a configured inventory with leafspine: PathForwarding takes addresses "
+             "from simulation/addressing.py, so this fabric is Mininet-only for now")
+    if 'controller' not in cfg:
+        bad("leafspine needs the trust controller; the baseline floods")
+    from controller.te_state import te_settings
+    try:
+        te = te_settings(cfg)
+    except ValueError as exc:
+        bad(f"te block is invalid: {exc}")
+        return
+    if not te['enabled']:
+        warn("te.enabled is false: every inter-leaf connection uses s0, the other spines idle")
+        return
+    ok(f"traffic engineering: mode={te['mode']}, weights load={te['weight_load']} "
+       f"trust={te['weight_trust']} latency={te['weight_latency']}")
+    if te['mode'] in ('load', 'trust', 'full') and len(fab.spines) < 3:
+        warn(f"mode {te['mode']} with {len(fab.spines)} spines: power-of-two-choices over "
+             f"two spines is just 'the better of the two'")
+
+
+def check_coding(cfg: dict) -> None:
+    """Only the codec exists so far (simulation/coding.py). A `coding:` block
+    gives the dashboard a codec preview; enabled: true would claim coded
+    transport that is not built, so it is refused rather than ignored."""
+    if not (cfg.get('coding') or {}):
+        return
+    from simulation.coding import coding_settings, preview
+    from simulation.fabric import build_fabric
+
+    print("==> Network coding")
+    try:
+        s = coding_settings(cfg)
+    except ValueError as exc:
+        bad(f"coding block is invalid: {exc}")
+        return
+    if s['enabled']:
+        bad("coding.enabled: true, but the coded UDP transport is not built yet -- "
+            "set it to false (the dashboard preview still runs)")
+    spines = [sp.name for sp in build_fabric(cfg).spines]
+    p = preview(s['k'], s['n'], s['fragment_bytes'], s['preview_task_bytes'], spines)
+    if not p['scenarios'][0]['decoded']:
+        bad("codec self-check failed: the task does not decode with nothing lost")
+        return
+    ok(f"codec preview: {p['task_bytes']:,} B task -> {p['coded']['fragments']} fragments, "
+       f"{p['coded']['wire_bytes']:,} B on the wire over {len(spines)} path(s)")
+    if not p['survives_any_one_path_loss']:
+        warn(f"k={s['k']}, n={s['n']} over {len(spines)} spine(s) does not survive losing "
+             f"one spine (docs/sem_min_plan.md §5.3) -- the dashboard will show that")
+
+
 def check_ledger(cfg: dict) -> None:
     """The replicated ledger: replicas up (external cluster) or their ports
     free (run_demo.py will start them)."""
@@ -396,6 +489,8 @@ def main() -> int:
     check_disk(events_path)
     check_ports(cfg)
     check_inventory(cfg)
+    check_topology(cfg)
+    check_coding(cfg)
     check_ledger(cfg)
     describe_run(cfg)
     check_ground_truth_is_recorded(cfg)
