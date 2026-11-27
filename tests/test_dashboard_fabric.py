@@ -1,0 +1,217 @@
+"""The dashboard's leaf-spine view and network-coding panel, executed for real.
+
+The page has no build step, so a syntax error blanks every panel. These run the
+page's own script under quickjs (tests/dashboard_js.py uses node, which not
+every machine has) against a minimal DOM stub, feed it the controller's real
+topology_graph() for a leaf-spine config, and check what the panels render.
+"""
+
+import json
+import re
+
+import pytest
+import yaml
+
+quickjs = pytest.importorskip('quickjs')
+
+from tests.dashboard_js import script_source  # noqa: E402
+
+_STUB = r'''
+function __mk(id){ return {id:id, style:{}, innerHTML:'', textContent:'', children:[], attrs:{},
+  classList:{add:function(){},remove:function(){},toggle:function(){}},
+  setAttribute:function(k,v){this.attrs[k]=v;}, getAttribute:function(k){return this.attrs[k];},
+  append:function(){for(var i=0;i<arguments.length;i++)this.children.push(arguments[i]);},
+  appendChild:function(c){this.children.push(c);return c;}, prepend:function(){}, remove:function(){},
+  querySelector:function(sel){ var m=/^(\w+)((?:\[[^\]]+\])*)/.exec(sel.split(',')[0].trim()); if(!m) return null;
+    var conds=[]; m[2].replace(/\[([\w-]+)="([^"]*)"\]/g,function(_,k,v){conds.push([k,v]);});
+    var st=this.children.slice(); while(st.length){ var c=st.shift(); if(!c||typeof c!=='object') continue;
+      if(c.id===m[1] && conds.every(function(kv){return String(c.attrs[kv[0]])===kv[1];})) return c;
+      st=st.concat(c.children);} return null; },
+  querySelectorAll:function(){return [];}, addEventListener:function(){},
+  getContext:function(){return null;},
+  getBoundingClientRect:function(){return {left:0,top:0,width:100,height:100};} }; }
+var __els = {};
+var document = { getElementById:function(id){ return __els[id] || (__els[id]=__mk(id)); },
+  createElementNS:function(ns,t){return __mk(t);}, createElement:function(t){return __mk(t);},
+  querySelector:function(){return null;}, querySelectorAll:function(){return [];},
+  addEventListener:function(){}, body:__mk('body') };
+var window = this; window.addEventListener = function(){};
+function URLSearchParams(){ this.get=function(){return null;}; this.has=function(){return false;}; }
+var location = {search:'', href:'', pathname:'/'};
+var localStorage = {getItem:function(){return null;}, setItem:function(){}};
+function setTimeout(){ return 1; } function clearTimeout(){} function setInterval(){ return 1; }
+function requestAnimationFrame(){ return 1; }
+function fetch(){ return new Promise(function(){}); }
+function EventSource(){ this.addEventListener=function(){}; }
+var performance = {now:function(){return 0;}};
+'''
+
+
+def _graph(cfg):
+    from controller.trust_balancer import TrustBalancerApp
+
+    class _W:
+        w1_trust, w2_cpu, w3_latency = 0.5, 0.3, 0.2
+
+    class _S:
+        edge_weights = _W()
+        isolation_threshold, anomaly_gate = 0.3, 0.5
+        anomaly_rail_enforced = True
+        selection_strategy, d_choices, epsilon = 'p2c', 2, 0.05
+
+    class _Bare:
+        topology_graph = TrustBalancerApp.topology_graph
+
+    b = _Bare()
+    b.cfg, b._link_params, b.state = cfg, {}, _S()
+    b.vip_ip, b.vip_port = '10.0.99.1', 9000
+    return b.topology_graph()
+
+
+def _page(graph):
+    ctx = quickjs.Context()
+    ctx.eval(_STUB)
+    ctx.eval(script_source())
+    ctx.eval('resetForTopology(' + json.dumps(graph) + ', 0);')
+    return ctx
+
+
+def _smoke(spines=3):
+    cfg = yaml.safe_load(open('config/params_leafspine_smoke.yaml'))
+    cfg['topology']['num_spines'] = spines
+    return cfg
+
+
+def test_tree_graph_has_no_fabric_or_coding_and_panels_stay_hidden():
+    cfg = yaml.safe_load(open('config/params_trust_demo.yaml'))
+    g = _graph(cfg)
+    assert 'te' not in g and 'coding' not in g
+    assert all('port_a' not in lk for lk in g['links'])
+    ctx = _page(g)
+    assert ctx.eval("document.getElementById('tePanel').style.display") == 'none'
+    assert ctx.eval("document.getElementById('ncPanel').style.display") == 'none'
+    assert json.loads(ctx.eval('JSON.stringify(S.pos.s0)')) == {'x': 560, 'y': 290}
+
+
+def test_leafspine_layout_puts_spines_above_leaves_above_devices():
+    ctx = _page(_graph(_smoke()))
+    pos = json.loads(ctx.eval('JSON.stringify(S.pos)'))
+    spines, leaves = ['s0', 's5', 's6'], ['s1', 's2', 's3', 's4']
+    assert {pos[s]['y'] for s in spines} == {70}
+    assert {pos[s]['y'] for s in leaves} == {250}
+    assert all(pos[f'iot{j}']['y'] > pos['srv1']['y'] > pos['s1']['y'] for j in range(1, 13))
+    xs = [pos[s]['x'] for s in leaves]
+    assert xs == sorted(xs) and len(set(xs)) == 4
+
+
+def test_fabric_link_load_comes_from_the_spine_port_counters():
+    g = _graph(_smoke())
+    link = next(lk for lk in g['links'] if lk['a'] == 's0' and lk['b'] == 's2')
+    ctx = _page(g)
+    ctx.eval("handle({type:'port_stats', ts:1, dpid:1, ports:[{port:%d, total_bps:3e6}]});"
+             % link['port_a'])
+    ctx.eval('renderFabricLoad();')
+    label = ctx.eval("gLinks.querySelector('text[data-load=\"s0|s2\"]').textContent")
+    assert label == '3.00 Mb/s'
+    te = ctx.eval("document.getElementById('te').innerHTML")
+    assert te.count('<tr>') == 4                 # header + 3 spines
+    assert 'carries every inter-leaf connection' in te
+
+
+@pytest.mark.parametrize('spines,expect', [
+    (3, {'all': '✓', 's0': '✓', 's5': '✓', 's6': '✓'}),
+    (2, {'all': '✓', 's0': '✗', 's5': '✓'}),
+])
+def test_coding_panel_shows_each_scenario_from_a_real_decode(spines, expect):
+    g = _graph(_smoke(spines))
+    ctx = _page(g)
+    got = {}
+    for i, sc in enumerate(g['coding']['scenarios']):
+        ctx.eval(f'ncSet({i})')
+        html = ctx.eval("document.getElementById('nc').innerHTML")
+        m = re.search(r'class="(?:ok|fail)">([✓✗])', html)
+        got[sc['lost_path'] or 'all'] = m.group(1)
+        assert f"{g['coding']['task_bytes']}" in html.replace(',', '')
+    assert got == expect
+    assert ctx.eval("document.getElementById('ncPanel').style.display") == ''
+
+
+# --------------------------------------------- traffic engineering (live) -- #
+def _snap(ts, bps=(6e6, 2e6, 1e6), trust=(1.0, 1.0, 0.5), mlu=0.3):
+    sp = [{'spine': s, 'dpid': d, 'connected': True, 'trust': t,
+           'band': 'full' if t > 0.6 else 'suspect', 'conns': 2, 'bps': b, 'max_util': mlu,
+           'links_up': 4, 'links': 4, 'share': 0.33, 'tasks': 10, 'task_success': 1.0,
+           'verdict': None, 'rtt_ms': None, 'probe_loss': None}
+          for s, d, b, t in zip(('s0', 's5', 's6'), (1, 6, 7), bps, trust)]
+    links = [{'spine': s, 'leaf': l, 'up': True, 'tx_bps': 0, 'rx_bps': 0, 'util': 0.0,
+              'capacity_mbps': 1000.0} for s in ('s0', 's5', 's6') for l in ('s1', 's2', 's3', 's4')]
+    return {'type': 'te_snapshot', 'ts': ts, 'mode': 'full', 'spines': sp, 'links': links,
+            'conns': 6, 'conns_local': 1, 'mlu': mlu, 'jain': 0.6, 'jain_conns': 0.98,
+            'paths_in_use': 3, 'reroutes_per_min': 1, 'decision_ms_mean': 0.1,
+            'decision_ms_p95': 0.2, 'local_share': 0.2}
+
+
+def _run(ctx, events):
+    for ev in events:
+        ctx.eval('handle(' + json.dumps(ev) + ');')
+
+
+def test_te_panel_reads_the_live_snapshot():
+    g = _graph(_smoke())
+    assert g['te']['enabled'] is True and g['te']['mode'] == 'full'
+    ctx = _page(g)
+    _run(ctx, [_snap(1)])
+    ctx.eval('renderFabricLoad();')
+    te = ctx.eval("document.getElementById('te').innerHTML")
+    for k in ('MLU', 'Jain · connections', '0.980', 'paths in use', 'reroutes / min', 'suspect'):
+        assert k in te, k
+    assert '30.0%' in te
+
+
+def test_animation_follows_the_connections_real_spine():
+    ctx = _page(_graph(_smoke()))
+    _run(ctx, [{'type': 'path', 'ts': 1, 'client_ip': '10.0.0.1', 'client_port': 40000,
+                'node': 'srv3', 'spine': 's6', 'kind': 'fabric', 'decision_ms': 0.1}])
+    hops = json.loads(ctx.eval(
+        "JSON.stringify(hopIds({client:'iot1', node:'srv3', spine:S.connSpine.get('10.0.0.1:40000')}))"))
+    assert hops == ['iot1', 's1', 's6', 's3', 'srv3']
+    pts6 = json.loads(ctx.eval("JSON.stringify(pathFor('iot1','srv3','s6'))"))
+    pts0 = json.loads(ctx.eval("JSON.stringify(pathFor('iot1','srv3'))"))
+    s6, s0 = json.loads(ctx.eval('JSON.stringify([S.pos.s6, S.pos.s0])'))
+    assert s6 in pts6 and s0 not in pts6 and s0 in pts0
+
+
+def test_link_down_is_dashed_and_marked_on_the_fabric_charts():
+    ctx = _page(_graph(_smoke()))
+    events = [_snap(t) for t in (1, 11, 21)]
+    events += [{'type': 'path', 'ts': 2 + k, 'client_ip': '10.0.0.1', 'client_port': 40000 + k,
+                'node': 'srv3', 'spine': sp, 'kind': 'fabric', 'decision_ms': 0.2}
+               for k, sp in enumerate(['s0', 's5', 's5', 's6'])]
+    events += [{'type': 'link_state', 'ts': 12, 'kind': 'link', 'spine': 's5', 'leaf': 's3',
+                'up': False, 'moved': 2, 'stranded': 0, 'rules_changed': 0, 'react_ms': 1.6,
+                'cx_reachable': True},
+               {'type': 'path_reroute', 'ts': 12, 'client_ip': '10.0.0.1', 'client_port': 40001,
+                'node': 'srv3', 'from_spine': 's5', 'to_spine': 's6', 'reason': 'x', 'install_ms': 0.9}]
+    _run(ctx, events)
+    assert ctx.eval("S.connSpine.get('10.0.0.1:40001')") == 's6'
+    ctx.eval('renderFabricLoad(); renderFabricCharts();')
+    line = "gLinks.querySelector('line[data-a=\"s5\"][data-b=\"s3\"]')"
+    assert ctx.eval(line + '.style.strokeDasharray') == '6 4'
+    assert ctx.eval("gLinks.querySelector('text[data-load=\"s5|s3\"]').textContent") == 'DOWN'
+    assert ctx.eval("document.getElementById('fabricChartsWrap').style.display") == ''
+    html = ctx.eval("document.getElementById('fabricCharts').innerHTML")
+    for key in ('sp_thr', 'sp_share', 'mlu', 'sp_trust', 'moved', 'pathms'):
+        assert f'data-key="{key}"' in html
+    assert 's5–s3 down' in html and 'class="fabricMark"' in html
+    for color in ('#3987e5', '#d95926', '#00b894'):
+        assert color in html
+    # Path share in bucket 0: s0 1, s5 2, s6 1 of 4.
+    share = json.loads(ctx.eval(
+        "JSON.stringify(fabricChartDefs().find(d=>d.key==='sp_share').series.map(s=>s.f(CH.buckets[0])))"))
+    assert share == [25, 50, 25]
+
+
+def test_tree_has_no_fabric_charts():
+    ctx = _page(_graph(yaml.safe_load(open('config/params_trust_demo.yaml'))))
+    ctx.eval('renderFabricCharts();')
+    assert ctx.eval("document.getElementById('fabricChartsWrap').style.display") == 'none'

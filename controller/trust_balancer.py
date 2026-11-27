@@ -892,7 +892,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
         msg = ev.msg
         key = (msg.datapath.id, msg.desc.port_no)
         link = self._fabric_ports.get(key)
-        if link is None:
+        if link is None or getattr(self, '_teardown', False):
             return
         ofproto = msg.datapath.ofproto
         end_down = (msg.reason == ofproto.OFPPR_DELETE
@@ -944,6 +944,8 @@ class TrustBalancerApp(app_manager.OSKenApp):
         tree keeps its old behaviour (one path, nothing to do)."""
         dp = ev.datapath
         if ev.state != DEAD_DISPATCHER or dp.id is None or self.fabric.kind == 'tree':
+            return
+        if getattr(self, '_teardown', False):
             return
         if self._datapaths.get(dp.id) is not dp:
             return
@@ -2279,6 +2281,10 @@ class TrustBalancerApp(app_manager.OSKenApp):
         resume, because the only caller is teardown. Returns True if a monitor
         was running to stop.
         """
+        # The harness is about to delete every link and switch: from here on a
+        # port or switch going away is teardown, not a fabric failure, and
+        # must not be re-routed around or recorded as one.
+        self._teardown = True
         monitor = getattr(self, 'flow_monitor', None)
         if monitor is None:
             return False

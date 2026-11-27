@@ -318,8 +318,23 @@ class TestClusterCharts(unittest.TestCase):
         self.assertEqual(defs.count("key: 'B'"), 1)
         self.assertIn('color: SERIES_1', defs)
         self.assertIn('color: SERIES_2', defs)
-        # No third hue smuggled in.
-        self.assertNotIn('SERIES_3', src)
+        # No third hue smuggled in here. (The fabric panel has a validated
+        # third slot for its third spine; see test_third_hue_is_the_validated_one.)
+        self.assertNotIn('SERIES_3', defs)
+
+    def test_third_hue_is_the_validated_one_and_only_spines_use_it(self):
+        """The third categorical slot exists for the leaf-spine fabric's third
+        spine. It was validated together with slots 1 and 2 on this surface
+        (dataviz validate_palette, --mode dark --surface #161b22 --pairs all);
+        any change to it needs that re-run, so the value is pinned here."""
+        src = source()
+        self.assertEqual(src.count("const SERIES_3 = '#00b894'"), 1)
+        fabric = src[src.index('// ------------------------------------------------------ fabric charts ----'):
+                     src.index('// The same metrics, one series PER CLUSTER')]
+        uses = [m.start() for m in re.finditer(r'SERIES_3', src)]
+        start = src.index(fabric)
+        self.assertTrue(all(start <= u < start + len(fabric) for u in uses), uses)
+        self.assertIn('SPINE_COLORS = [SERIES_1, SERIES_2, SERIES_3]', fabric)
 
     def test_cluster_membership_comes_from_the_topology_roster(self):
         # Not a hardcoded srv1..srv4 list: the roster is whatever the run
@@ -515,7 +530,7 @@ class TestScalingPanel(unittest.TestCase):
         block = self.scale_block()
         self.assertIn('color: SERIES_1', block)
         self.assertIn('color: SERIES_2', block)
-        self.assertNotIn('SERIES_3', source())
+        self.assertNotIn('SERIES_3', block)
         # Exactly two strategies plotted.
         self.assertEqual(block.count("name: 'p2c'"), 1)
         self.assertEqual(block.count("name: 'argmax'"), 1)

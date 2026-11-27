@@ -234,6 +234,8 @@
   .attackBand { fill: var(--bad); opacity: .07; }
   .attackEdge { stroke: var(--bad); stroke-width: 1; opacity: .45; }
   .attackLab { font-size: 8px; fill: var(--bad); opacity: .85; text-anchor: start; }
+  .fabricMark { stroke: var(--warn); stroke-width: 1; stroke-dasharray: 3 2; opacity: .8; }
+  .fabricMarkLab { font-size: 8px; fill: var(--muted); text-anchor: start; }
   .clegend { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 5px; font-size: 10px; color: var(--muted); }
   .clegend span { display: inline-flex; align-items: center; gap: 5px; }
   .ckey { width: 10px; height: 2px; border-radius: 1px; display: inline-block; }
@@ -597,6 +599,20 @@
     </h2>
     <div class="body">
       <div class="charts" id="charts">
+        <div class="empty">waiting for the first bucket to close…</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="wide" id="fabricChartsWrap" style="display:none">
+  <div class="panel">
+    <h2>Fabric over time — traffic engineering
+      <span class="note">— the same 10s buckets; one colour per spine on every chart; dashed
+        marks are link and spine failures (PortStatus / disconnect) and recoveries</span>
+    </h2>
+    <div class="body">
+      <div class="charts" id="fabricCharts">
         <div class="empty">waiting for the first bucket to close…</div>
       </div>
     </div>
@@ -2356,6 +2372,9 @@ const CH = {
   // Same key controller/trust_state.py's _dispatches uses; a re-steer changes
   // which node serves a request, never the client port it came from.
   routeOrigin: new Map(),
+  lastTe: null,                   // latest te_snapshot, for forward-fill
+  fabricMarks: [],                // [{at: bucket index (fractional), label}]
+  fabricDown: new Set(),          // links/spines currently marked down
 };
 
 // Cap on CH.routeOrigin. A re-steer arrives at most a couple of seconds after
@@ -2404,6 +2423,11 @@ function bucketFor(ts) {
       // Same rule per node, or a quiet cluster reads as a dead one.
       bps: CH.lastBps, share: {},
       byNode: {}, bpsByNode: { ...CH.lastBpsByNode },
+      // Traffic engineering (leaf-spine). `te` forward-fills like throughput:
+      // the latest te_snapshot, so a bucket with no poll in it is not a fabric
+      // with zero load. mlu is the bucket's worst poll, not its last.
+      te: CH.lastTe, mlu: null,
+      pathN: {}, pathFabric: 0, pathMs: [], moved: 0,
     });
   }
   if (CH.buckets.length > MAX_BUCKETS) {
@@ -2449,6 +2473,9 @@ function resetCharts(ts) {
   CH.prevDropPkts = {};
   CH.lastBps = 0;
   CH.lastBpsByNode = {};
+  CH.lastTe = null;
+  CH.fabricMarks = [];
+  CH.fabricDown = new Set();
 }
 
 function chartIngest(ev) {
@@ -2461,6 +2488,33 @@ function chartIngest(ev) {
   const b = bucketFor(ts);
 
   switch (ev.type) {
+    case 'path':
+      if (ev.kind === 'fabric' && ev.spine) {
+        b.pathN[ev.spine] = (b.pathN[ev.spine] || 0) + 1;
+        b.pathFabric++;
+      }
+      if (typeof ev.decision_ms === 'number') b.pathMs.push(ev.decision_ms);
+      break;
+    case 'te_snapshot':
+      b.te = CH.lastTe = ev;
+      if (typeof ev.mlu === 'number') b.mlu = Math.max(b.mlu === null ? 0 : b.mlu, ev.mlu);
+      break;
+    case 'path_reroute':
+      b.moved++;
+      break;
+    case 'link_state': {
+      // Mark failures, and recoveries of something marked failed. The spine
+      // "up" events every run starts with are not marks.
+      const what = ev.kind === 'spine' ? ev.spine : `${ev.spine}–${ev.leaf}`;
+      if (!ev.up || CH.fabricDown.has(what)) {
+        if (ev.up) CH.fabricDown.delete(what); else CH.fabricDown.add(what);
+        // Snapped to its bucket: each plotted point sits at its bucket's
+        // start, so an exact-time mark would land right of the spike it caused.
+        CH.fabricMarks.push({ at: Math.floor((ts - CH.t0) / BUCKET_S), label: `${what} ${ev.up ? 'up' : 'down'}` });
+        if (CH.fabricMarks.length > 50) CH.fabricMarks.shift();
+      }
+      break;
+    }
     case 'route': {
       b.offered++; b.served++;
       if (ev.chosen) {
@@ -2734,6 +2788,54 @@ const CHART_DEFS = [
         f: b => { const m = mean(b.containedA); return m === null ? null : 100 * m; } }] },
 ];
 
+// ------------------------------------------------------ fabric charts ----
+// One colour per spine, fixed by the spine's position in the fabric (s0 is
+// always slot 1) and held across every chart in the panel, so a hue means the
+// same spine everywhere. Three slots, validated together on this surface with
+// the dataviz palette validator (--mode dark --surface #161b22 --pairs all:
+// worst CVD dE 12.7, normal-vision dE 21.1, all >= 3:1). A fourth spine has no
+// validated hue: the charts then show the first three and say so, rather than
+// inventing a colour.
+const SERIES_3 = '#00b894';   // validated categorical slot 3 (aqua)
+const SPINE_COLORS = [SERIES_1, SERIES_2, SERIES_3];
+// Single-quantity charts in this panel are not about one spine, so they do
+// not borrow a spine's hue.
+const FABRIC_NEUTRAL = '#8b949e';
+
+function spineOf(b, name) {
+  return b.te ? (b.te.spines || []).find(x => x.spine === name) : null;
+}
+
+function fabricChartDefs() {
+  const te = S.topo && S.topo.te;
+  if (!te || !te.spines || !te.spines.length) return [];
+  const spines = te.spines.slice(0, SPINE_COLORS.length);
+  const more = te.spines.length > spines.length ? ` (first ${spines.length} of ${te.spines.length} spines)` : '';
+  const per = (f) => spines.map((sp, i) => ({ name: sp, color: SPINE_COLORS[i], f: b => f(b, sp) }));
+  return [
+    { key: 'sp_thr', title: 'Throughput per spine', sub: 'OFPPortStats at the spine ports, both directions' + more,
+      unit: 'kbps', series: per((b, sp) => { const x = spineOf(b, sp); return x ? x.bps / 1000 : null; }) },
+    { key: 'sp_share', title: 'Path share', sub: 'new inter-leaf connections placed on each spine' + more,
+      unit: '%', max: 100, series: per((b, sp) => b.pathFabric ? 100 * (b.pathN[sp] || 0) / b.pathFabric : null) },
+    { key: 'mlu', title: 'Max link utilisation', sub: 'busiest fabric link, per direction, of configured capacity',
+      unit: '%', series: [{ name: 'MLU', color: FABRIC_NEUTRAL, f: b => b.mlu === null ? null : 100 * b.mlu }] },
+    { key: 'sp_trust', title: 'Switch trust', sub: 'T_switch per spine (per-hop witness)' + more,
+      unit: '', max: 1, series: per((b, sp) => { const x = spineOf(b, sp); return x ? x.trust : null; }) },
+    { key: 'moved', title: 'Connections moved', sub: 'live connections re-steered between spines (failure, congestion, quarantine)',
+      unit: '', series: [{ name: 'moved', color: FABRIC_NEUTRAL, f: b => b.moved }] },
+    { key: 'pathms', title: 'Path decision time', sub: 'p95 of choosing a spine, on top of the server choice',
+      unit: 'ms', series: [{ name: 'p95', color: FABRIC_NEUTRAL, f: b => pct(b.pathMs, 95) }] },
+  ];
+}
+
+function renderFabricCharts() {
+  const wrap = document.getElementById('fabricChartsWrap');
+  const defs = fabricChartDefs();
+  if (!wrap) return;
+  wrap.style.display = defs.length ? '' : 'none';
+  if (defs.length) renderCharts('fabricCharts', defs, { marks: CH.fabricMarks });
+}
+
 // The same metrics, one series PER CLUSTER instead of per quantity.
 //
 // Built the same way and read the same way, with three differences forced by
@@ -2810,7 +2912,7 @@ function fmt(v, unit) {
 // own magnitude -- otherwise one axis reads "0.00 / 50.0 / 100", three
 // different precisions for three numbers on the same scale.
 function fmtTick(v, top) {
-  const d = top >= 10 ? 0 : top >= 1 ? 1 : 2;
+  const d = top >= 10 ? 0 : top >= 1 ? 1 : top >= 0.1 ? 2 : 3;
   return v.toFixed(d);
 }
 
@@ -2825,6 +2927,7 @@ function scheduleChartRender() {
     _chartTimer = null;
     renderCharts();
     renderClusterCharts();
+    renderFabricCharts();
   }, 500);
 }
 
@@ -2893,7 +2996,14 @@ function renderCharts(hostId = 'charts', defs = CHART_DEFS, opts = {}) {
     }).join('');
     const bandLab = onsets.filter(o => o.at / BUCKET_S >= firstI && o.at / BUCKET_S <= lastI)
       .map((o, k) => `<text class="attackLab" x="${(x(o.at / BUCKET_S) + 3).toFixed(1)}" `
-        + `y="${PT + 9 + k * 9}">${o.id} ${o.attack}</text>`).join('');
+        + `y="${PT + 9 + k * 9}">${o.id} ${o.attack}</text>`).join('')
+      // Point events (fabric failures): a dashed edge and a label, no band --
+      // a link going down is an instant, not a regime that runs to the end.
+      + (opts.marks || []).filter(m => m.at >= firstI && m.at <= lastI + 1).map((m, k) => {
+          const mx = x(Math.min(m.at, lastI)).toFixed(1);
+          return `<line class="fabricMark" x1="${mx}" y1="${PT}" x2="${mx}" y2="${PT + ih}"></line>`
+               + `<text class="fabricMarkLab" x="${(+mx + 3).toFixed(1)}" y="${PT + 9 + (k % 4) * 9}">${esc(m.label)}</text>`;
+        }).join('');
 
     const grid = [0, 0.5, 1].map(f => {
       const gy = (PT + ih - f * ih).toFixed(1);

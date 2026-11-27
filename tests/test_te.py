@@ -490,3 +490,14 @@ def test_fast_failover_pins_use_the_group(tmp_path, monkeypatch):
         acts = [x for i in mod.instructions for x in getattr(i, 'actions', [])]
         assert isinstance(acts[-1], ofproto_v1_3_parser.OFPActionGroup)
         assert acts[-1].group_id == a.forwarding.group_id('s5') == 2
+
+
+def test_teardown_is_not_a_fabric_failure(app):
+    """Found in the 27 Nov live run: Mininet deleting every link at the end
+    was recorded as 14 link failures and 3 dead spines."""
+    _connect_all(app)
+    app.pause_monitor()
+    link = app.te.links[('s0', 's1')]
+    _port_status(app, link.leaf_dpid, link.leaf_port, down=True)
+    app.state_change_handler(mock.Mock(datapath=app._datapaths[1], state=DEAD_DISPATCHER))
+    assert link.up and app.te.spines['s0'].connected and not app.forwarding.links_down
