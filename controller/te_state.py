@@ -50,7 +50,8 @@ DEFAULTS: Dict[str, Any] = {
     'rebalance_persist': 3,
     'move_cooldown_s': 10.0,
     'fast_failover': False,
-    'probe_interval_s': 2.0,
+    'probe_interval_s': 2.0,     # 0 disables the latency probes
+    'probe_timeout_s': 1.0,
     'switch_isolation_threshold': 0.3,
     'switch_suspect_threshold': 0.6,
     'witness_windows': 3,
@@ -76,7 +77,7 @@ def te_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError('te.enabled needs topology.kind: leafspine')
     for k in ('weight_load', 'weight_trust', 'weight_latency', 'epsilon', 'util_threshold',
               'expected_conn_kbps', 'initial_switch_trust', 'move_cooldown_s',
-              'probe_interval_s', 'switch_isolation_threshold', 'switch_suspect_threshold',
+              'probe_interval_s', 'probe_timeout_s', 'switch_isolation_threshold', 'switch_suspect_threshold',
               'witness_loss_ratio', 'switch_trust_decay', 'probation_fraction'):
         s[k] = float(s[k])
     for k in ('d_choices', 'rebalance_persist', 'witness_windows', 'witness_min_packets',
@@ -450,4 +451,9 @@ class TEState:
                 'decision_ms_mean': round(sum(dms) / len(dms), 3) if dms else None,
                 'decision_ms_p95': round(dms[int(0.95 * (len(dms) - 1))], 3) if dms else None,
                 'local_share': round(recent.count(None) / len(recent), 4) if recent else 0.0,
+                'paths': [{
+                    'spine': k[0], 'a': k[1], 'b': k[2],
+                    'rtt_ms': round(self.probe_rtt[k][0], 3) if k in self.probe_rtt else None,
+                    'loss': round(1.0 - sum(h) / len(h), 4) if h else None,
+                } for k, h in sorted(self.probe_hist.items())],
             }

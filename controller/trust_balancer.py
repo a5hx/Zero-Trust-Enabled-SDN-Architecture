@@ -66,6 +66,7 @@ from controller import pipeline
 from controller.forwarding import build_forwarding, send_arp_reply
 from controller.te_state import TEState, te_settings
 from controller.path_selector import PathSelector
+from controller.probes import ETH_TYPE_PROBE, Prober
 
 logger = logging.getLogger(__name__)
 
@@ -654,6 +655,11 @@ class TrustBalancerApp(app_manager.OSKenApp):
         self.te_cfg = te_settings(cfg)
         self.te: Optional[TEState] = TEState(self.fabric, self.te_cfg) if self.te_cfg['enabled'] else None
         self.path_selector: Optional[PathSelector] = PathSelector(self.te) if self.te else None
+        # Path latency/loss probes (controller/probes.py): TE only.
+        self.prober: Optional[Prober] = (
+            Prober(self.fabric, self.te, self._send_flow_mod,
+                   timeout_s=self.te_cfg['probe_timeout_s'])
+            if self.te is not None and self.te_cfg['probe_interval_s'] > 0 else None)
         if self.te is not None:
             logger.info("Traffic engineering ON: mode=%s, %d spines%s",
                         self.te_cfg['mode'], len(self.te.spines),
@@ -818,6 +824,8 @@ class TrustBalancerApp(app_manager.OSKenApp):
                 hub.spawn(self.port_stats.run)
             self.port_stats.on_ports = self._te_on_ports
             hub.spawn(self._te_loop)
+            if self.prober is not None:
+                hub.spawn(self._probe_loop)
 
         logger.info(
             "TrustBalancerApp started: vip=%s:%d, api=%s:%d, nodes=%s",
@@ -866,6 +874,8 @@ class TrustBalancerApp(app_manager.OSKenApp):
         # TABLE_L2 (and, for leaf-spine, the all-ARP punt in TABLE_VIP):
         # owned by the forwarding strategy.
         self.forwarding.on_switch_connect(dp)
+        if self.prober is not None:
+            self.prober.on_switch_connect(dp)
         if self.fabric.kind != 'tree':
             sw = self.fabric.switch_by_dpid(dp.id)
             if sw is not None and sw.role == 'spine':
@@ -936,6 +946,13 @@ class TrustBalancerApp(app_manager.OSKenApp):
                          detected_by=detected_by, rules_changed=len(rules),
                          moved=moved, stranded=stranded, react_ms=react_ms,
                          cx_reachable=self.forwarding.cx_reachable(leaf))
+
+    @set_ev_cls(ofp_event.EventOFPEchoReply, MAIN_DISPATCHER)
+    def echo_reply_handler(self, ev):
+        """Only the probe loop's own echoes (os-ken sends keep-alive echoes
+        of its own, which carry different data)."""
+        if self.prober is not None and ev.msg.data == b'ztsdn-probe':
+            self.prober.on_echo_reply(ev.msg.datapath)
 
     @set_ev_cls(ofp_event.EventOFPStateChange, [MAIN_DISPATCHER, DEAD_DISPATCHER])
     def state_change_handler(self, ev):
@@ -1156,6 +1173,10 @@ class TrustBalancerApp(app_manager.OSKenApp):
         pkt = packet.Packet(msg.data)
         eth = pkt.get_protocols(ethernet.ethernet)[0]
         if eth.ethertype == ether_types.ETH_TYPE_LLDP:
+            return
+        if eth.ethertype == ETH_TYPE_PROBE:
+            if self.prober is not None:
+                self.prober.on_packet_in(dp, msg.data)
             return
 
         if msg.table_id == self.TABLE_VIP:
@@ -1820,7 +1841,17 @@ class TrustBalancerApp(app_manager.OSKenApp):
         while True:
             hub.sleep(self.monitor_interval_s)
             self.te.reap(max_age)
-            self.bus.publish('te_snapshot', **self.te.snapshot())
+            snap = self.te.snapshot()
+            if self.prober is not None:
+                snap['probes'] = self.prober.stats()
+            self.bus.publish('te_snapshot', **snap)
+
+    def _probe_loop(self) -> None:
+        while not getattr(self, '_teardown', False):
+            hub.sleep(self.te_cfg['probe_interval_s'])
+            if getattr(self, '_teardown', False):
+                break
+            self.prober.tick(self._datapaths)
 
     def _cookie_for(self, node_id: str) -> int:
         return self._cookie_base | srv_index(node_id)

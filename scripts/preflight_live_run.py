@@ -224,6 +224,12 @@ def check_topology(cfg: dict) -> None:
     ok("link failure: PortStatus re-points base forwarding and moves live connections"
        + ("; fast-failover groups on every leaf (data-plane failover)" if te['fast_failover']
           else "; no fast-failover groups (controller reaction only)"))
+    if te['probe_interval_s'] > 0:
+        n = len(fab.leaves) * (len(fab.leaves) - 1) // 2 * len(fab.spines)
+        ok(f"path probes: {n} every {te['probe_interval_s']:g} s (EtherType 0x88b5), "
+           f"lost after {te['probe_timeout_s']:g} s")
+    else:
+        warn("te.probe_interval_s is 0: no path latency/loss, the latency term of PathScore is idle")
     if te['mode'] in ('load', 'trust', 'full') and len(fab.spines) < 3:
         warn(f"mode {te['mode']} with {len(fab.spines)} spines: power-of-two-choices over "
              f"two spines is just 'the better of the two'")

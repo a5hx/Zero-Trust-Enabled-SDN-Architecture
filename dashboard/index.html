@@ -2821,6 +2821,10 @@ function fabricChartDefs() {
       unit: '%', series: [{ name: 'MLU', color: FABRIC_NEUTRAL, f: b => b.mlu === null ? null : 100 * b.mlu }] },
     { key: 'sp_trust', title: 'Switch trust', sub: 'T_switch per spine (per-hop witness)' + more,
       unit: '', max: 1, series: per((b, sp) => { const x = spineOf(b, sp); return x ? x.trust : null; }) },
+    { key: 'sp_rtt', title: 'Path latency per spine', sub: 'probe one-way estimate, mean over leaf pairs (RTT minus switch echo)' + more,
+      unit: 'ms', series: per((b, sp) => { const x = spineOf(b, sp); return x && x.rtt_ms != null ? x.rtt_ms : null; }) },
+    { key: 'sp_loss', title: 'Probe loss per spine', sub: 'share of probes through the spine not back within the timeout' + more,
+      unit: '%', max: 100, series: per((b, sp) => { const x = spineOf(b, sp); return x && x.probe_loss != null ? 100 * x.probe_loss : null; }) },
     { key: 'moved', title: 'Connections moved', sub: 'live connections re-steered between spines (failure, congestion, quarantine)',
       unit: '', series: [{ name: 'moved', color: FABRIC_NEUTRAL, f: b => b.moved }] },
     { key: 'pathms', title: 'Path decision time', sub: 'p95 of choosing a spine, on top of the server choice',
@@ -3865,7 +3869,11 @@ function renderFabricLoad() {
     }).join('');
     table = `<table><tr><th>spine</th><th>switch</th><th>links</th><th>measured load</th><th>share</th><th>role</th></tr>${body}</table>`;
   }
-  document.getElementById('te').innerHTML = head + metrics + table
+  const pr = snap && snap.probes;
+  const probes = pr ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">Path probes:
+       ${pr.sent} sent, ${pr.received} back, <span style="${pr.lost ? 'color:var(--bad)' : ''}">${pr.lost} lost</span>,
+       ${pr.pending} in flight. Latency is the probe round trip minus half the OpenFlow echo time to each end switch.</div>` : '';
+  document.getElementById('te').innerHTML = head + metrics + table + probes
     + `<div style="font-size:10px;color:var(--muted);margin-top:6px">Load and utilisation are OFPPortStats counters at each spine port;
        utilisation is per direction against the configured link rate (the switch cannot report a tc-imposed rate).</div>`;
 }

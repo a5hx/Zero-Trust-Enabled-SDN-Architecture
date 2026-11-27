@@ -200,7 +200,7 @@ def test_link_down_is_dashed_and_marked_on_the_fabric_charts():
     assert ctx.eval("gLinks.querySelector('text[data-load=\"s5|s3\"]').textContent") == 'DOWN'
     assert ctx.eval("document.getElementById('fabricChartsWrap').style.display") == ''
     html = ctx.eval("document.getElementById('fabricCharts').innerHTML")
-    for key in ('sp_thr', 'sp_share', 'mlu', 'sp_trust', 'moved', 'pathms'):
+    for key in ('sp_thr', 'sp_share', 'mlu', 'sp_trust', 'sp_rtt', 'sp_loss', 'moved', 'pathms'):
         assert f'data-key="{key}"' in html
     assert 's5–s3 down' in html and 'class="fabricMark"' in html
     for color in ('#3987e5', '#d95926', '#00b894'):
