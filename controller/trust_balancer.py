@@ -754,6 +754,10 @@ class TrustBalancerApp(app_manager.OSKenApp):
             self.flow_monitor.witness_verdicts = self._witness_gate_verdict
         # Phase 2c: an emulated misreporting switch, keyed by dpid.
         self._switch_lies = {lie.dpid: lie for lie in parse_switch_lies(self.cfg)}
+        # TE Phase 7: a spine that falsifies its port counters
+        # (simulation/switch_adversary.py PortCounterLie), keyed by dpid.
+        from simulation.switch_adversary import port_lies
+        self._port_lies = port_lies(self.cfg, self.fabric)
         self._started_mono = time.monotonic()
 
         # Phase 4: admit a server only while it holds a fresh, good attestation
@@ -1152,6 +1156,11 @@ class TrustBalancerApp(app_manager.OSKenApp):
     def port_stats_reply_handler(self, ev):
         """OFPPortStats replies, forwarded to PortStatsPoller for the same
         reason as flow stats above (plain object, can't self-register)."""
+        lie = getattr(self, '_port_lies', {}).get(ev.msg.datapath.id)
+        if lie is not None and time.monotonic() - self._started_mono >= lie.start_s:
+            # TE Phase 7: the spine reports what a lying spine would, before
+            # the poller, the dashboard or the hop witness reads it.
+            lie.apply(ev.msg.body)
         if self.port_stats is not None:
             self.port_stats.handle_reply(ev)
 
@@ -2489,6 +2498,21 @@ class TrustBalancerApp(app_manager.OSKenApp):
         tampered = set((self.cfg.get('simulation') or {}).get('tampered_agents') or [])
         from controller.switch_witness import parse_switch_lies
         switch_lies = {lie.dpid: lie for lie in parse_switch_lies(self.cfg)}
+        # TE Phase 7 ground truth, only when configured: spine attacks and
+        # honest bulk traffic (simulation/switch_adversary.py,
+        # simulation/background_traffic.py). Same rule as the servers: for
+        # marking after the controller catches it, never for colouring before.
+        spine_truth: List[Dict[str, Any]] = []
+        bulk_truth: List[Dict[str, Any]] = []
+        if fabric.kind != 'tree':
+            from simulation.background_traffic import parse_background
+            from simulation.switch_adversary import parse_spine_attacks
+            spine_truth = [a.ground_truth() for a in parse_spine_attacks(self.cfg, fabric)]
+            bulk_truth = [f.ground_truth() for f in parse_background(self.cfg, fabric)]
+            for gt in spine_truth:
+                for nd in nodes:
+                    if nd['id'] == gt['spine'] and 'attack' not in nd:
+                        nd.update(attack=f"spine_{gt['attack']}", attack_start_s=gt['start_s'])
         for i in range(1, n_edge + 1):
             nodes.append({
                 'id': f's{i}', 'kind': 'edge_switch', 'dpid': i + 1,
@@ -2590,7 +2614,10 @@ class TrustBalancerApp(app_manager.OSKenApp):
             # Leaf-spine only: which spine carries what. Path selection is not
             # built yet, so every inter-leaf connection crosses the default
             # spine; the dashboard draws packet paths through it.
-            **({'te': _te_graph_block(self.cfg, fabric)} if fabric.kind != 'tree' else {}),
+            **({'te': {**_te_graph_block(self.cfg, fabric),
+                       **({'spine_attacks': spine_truth} if spine_truth else {}),
+                       **({'background_traffic': bulk_truth} if bulk_truth else {})}}
+               if fabric.kind != 'tree' else {}),
             # Network coding, only when the config has a `coding:` block: the
             # real codec run on a task of the configured size, fragments
             # spread over the spines (simulation/coding.py preview()).

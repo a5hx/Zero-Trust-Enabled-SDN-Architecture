@@ -563,6 +563,33 @@ def _auditor_controller(cfg: dict):
     return str(addr), int(block.get('ofp_port', 6654))
 
 
+def _start_fabric_schedule(net: Any, cfg: Dict[str, Any], fabric: Any):
+    """Start the spine-attack and background-traffic schedule
+    (simulation/switch_adversary.py, simulation/background_traffic.py), or
+    return None when neither is configured. Each action that runs is logged to
+    logs/fabric_actions.jsonl with the time it really ran."""
+    from pathlib import Path
+
+    from simulation import background_traffic, switch_adversary
+
+    def host_cmd(host: str, cmd: str) -> None:
+        net.get(host).cmd(cmd)
+
+    actions = (switch_adversary.attack_actions(cfg, fabric)
+               + background_traffic.traffic_actions(cfg, fabric, host_cmd))
+    if not actions:
+        return None
+    actions.sort(key=lambda a: a.t)
+    log = Path('logs/fabric_actions.jsonl')
+    log.unlink(missing_ok=True)            # this run's actions only
+    sched = switch_adversary.Schedule(actions, log)
+    sched.start()
+    logger.warning("Fabric schedule: %s",
+                   ', '.join(f"{'undo' if a.undo else 'apply'} {a.label} @ {a.t:g}s"
+                             for a in actions))
+    return sched
+
+
 def run_topology(cfg: Dict[str, Any], interactive: bool = False) -> None:
     """Launch the Mininet network with a remote os-ken controller.
 
@@ -610,6 +637,12 @@ def run_topology(cfg: Dict[str, Any], interactive: bool = False) -> None:
         raise RuntimeError(
             "topology.kind: leafspine needs the trust controller (a `controller:` "
             "block); a flooding learning switch would storm on the spine loops")
+    if trust_mode:
+        # Spine attacks and background traffic (TE Phase 7): validated, and the
+        # attack flag checked, before anything is built -- not 40 s into a run.
+        from simulation import background_traffic, switch_adversary
+        switch_adversary.check_allowed(cfg, topo.fabric)
+        background_traffic.parse_background(cfg, topo.fabric)
 
     net = Mininet(
         topo=topo,
@@ -668,6 +701,8 @@ def run_topology(cfg: Dict[str, Any], interactive: bool = False) -> None:
                     f"see logs/<srv>_agent.log; aborting rather than recording "
                     f"an uncapped run as a capped one")
         cpu_profiles.start_schedule(cfg, throttle_stop)
+        # Same t = 0 as the throttle schedule and every server attack's start_s.
+        adversary = _start_fabric_schedule(net, cfg, topo.fabric)
         loss = _sampled_reachability_check(net, cfg)
 
         duration = cfg['simulation']['duration_s']
@@ -684,6 +719,8 @@ def run_topology(cfg: Dict[str, Any], interactive: bool = False) -> None:
             time.sleep(duration)
 
         throttle_stop.set()
+        if adversary is not None:
+            adversary.finish()             # never leave a drop rule or a downed link
         _stop_trust_agents(net, cfg)
         time.sleep(1.0)                    # let the agents exit before rmdir
         cpu_profiles.teardown(cfg)

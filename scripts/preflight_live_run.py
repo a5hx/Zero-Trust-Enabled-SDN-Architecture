@@ -486,6 +486,54 @@ def check_ledger_verification(cfg: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
+def check_fabric_adversary(cfg: dict) -> None:
+    """Spine attacks and background traffic (TE Phase 7): valid against the
+    fabric, the tools present, and the start command carrying the attack flag
+    (sudo drops the environment, so it has to be on the sudo line)."""
+    sim = cfg.get('simulation') or {}
+    if not (sim.get('malicious_spines') or sim.get('background_traffic')):
+        return
+    import shutil
+
+    from simulation.background_traffic import parse_background
+    from simulation.fabric import build_fabric
+    from simulation.switch_adversary import ENV_FLAG, parse_spine_attacks
+
+    print("==> Spine attacks and background traffic")
+    try:
+        fab = build_fabric(cfg)
+        attacks = parse_spine_attacks(cfg, fab)
+        flows = parse_background(cfg, fab)
+    except (ValueError, KeyError) as exc:
+        bad(f"invalid: {exc}")
+        return
+    for a in attacks:
+        what = a.leaf or a.server or (f"{a.drop_fraction:.0%}" if a.attack == 'grayhole' else '')
+        until = f"for {a.duration_s:g} s" if a.duration_s else "until the end"
+        base = "controller start" if a.controller_side else "agent launch"
+        ok(f"{a.attack} on {a.spine} {what} at {a.start_s:g} s after {base}, {until}".replace('  ', ' '))
+    if any(a.attack == 'counter_lie' for a in attacks) and any(
+            not a.controller_side for a in attacks):
+        warn("counter_lie's start_s counts from controller start, the other attacks' "
+             "from agent launch: compare onsets in logs/fabric_actions.jsonl")
+    for f in flows:
+        gt = f.ground_truth()
+        ok(f"bulk UDP {f.src_leaf} -> {f.dst_leaf} via {f.spine}: {f.pairs} x "
+           f"{f.rate_mbps:g} Mb/s = {gt['offered_mbps']:g} Mb/s at {f.start_s:g} s "
+           f"for {f.duration_s:g} s")
+        cap = int((cfg.get('topology') or {}).get('spine_link_mbps', 1000))
+        if gt['offered_mbps'] <= cap:
+            warn(f"offered {gt['offered_mbps']:g} Mb/s <= spine_link_mbps {cap}: "
+                 f"this will load the link but not congest it")
+    if flows and shutil.which('iperf3') is None:
+        bad("background_traffic needs iperf3 (sudo apt install iperf3)")
+    if any(not a.controller_side for a in attacks):
+        if shutil.which('ovs-ofctl') is None:
+            bad("spine attacks need ovs-ofctl")
+        warn(f"spine attacks refuse to start without {ENV_FLAG}=1; sudo drops the "
+             f"environment, so start with: sudo {ENV_FLAG}=1 python3 run_demo.py ...")
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -503,6 +551,7 @@ def main() -> int:
     check_inventory(cfg)
     check_topology(cfg)
     check_coding(cfg)
+    check_fabric_adversary(cfg)
     check_ledger(cfg)
     describe_run(cfg)
     check_ground_truth_is_recorded(cfg)
