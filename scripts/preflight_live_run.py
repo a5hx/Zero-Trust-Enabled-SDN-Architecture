@@ -224,6 +224,9 @@ def check_topology(cfg: dict) -> None:
     ok("link failure: PortStatus re-points base forwarding and moves live connections"
        + ("; fast-failover groups on every leaf (data-plane failover)" if te['fast_failover']
           else "; no fast-failover groups (controller reaction only)"))
+    ok(f"per-hop witness: loss/disagreement > {te['witness_loss_ratio']:.0%} for "
+       f"{te['witness_windows']} windows of >= {te['witness_min_packets']} pkts quarantines a spine; "
+       f"probation after {te['quarantine_hold_s']:g} s")
     if te['probe_interval_s'] > 0:
         n = len(fab.leaves) * (len(fab.leaves) - 1) // 2 * len(fab.spines)
         ok(f"path probes: {n} every {te['probe_interval_s']:g} s (EtherType 0x88b5), "

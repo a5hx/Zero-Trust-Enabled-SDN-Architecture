@@ -216,6 +216,10 @@ class PathForwarding(Forwarding):
         # Failure state: (spine, leaf) links down, spines disconnected.
         self.links_down: Set[Tuple[str, str]] = set()
         self.spines_down: Set[str] = set()
+        # Spines TE has quarantined: routed around like a dead one, but kept
+        # connected and its rules kept, so its counters still show whether it
+        # recovered. (cx stays on s0 regardless -- it has no other path.)
+        self.spines_avoided: Set[str] = set()
         # What table 1 holds per switch, {mac: ('port'|'group', n)}, so a
         # failure only rewrites the rules that change.
         self.installed: Dict[str, Dict[str, Tuple[str, int]]] = {}
@@ -248,7 +252,8 @@ class PathForwarding(Forwarding):
         return fab.port_toward(switch, host.leaf)
 
     def usable(self, spine: str, leaf: str) -> bool:
-        return spine not in self.spines_down and (spine, leaf) not in self.links_down
+        return (spine not in self.spines_down and spine not in self.spines_avoided
+                and (spine, leaf) not in self.links_down)
 
     def uplink_spine(self, src_leaf: str, dst_leaf: str) -> str:
         """The spine a leaf uses for a destination on another leaf: the
@@ -262,7 +267,8 @@ class PathForwarding(Forwarding):
         return self.default_spine
 
     def cx_reachable(self, leaf: str) -> bool:
-        return self.usable(self.default_spine, leaf)
+        return (self.default_spine not in self.spines_down
+                and (self.default_spine, leaf) not in self.links_down)
 
     # ---- fast-failover groups --------------------------------------- #
     def group_id(self, spine: str) -> int:
@@ -330,6 +336,13 @@ class PathForwarding(Forwarding):
             self.spines_down.discard(spine)
         else:
             self.spines_down.add(spine)
+        return self.reconcile(datapaths)
+
+    def on_spine_trust(self, datapaths: Dict[int, Any], spine: str, avoid: bool):
+        if avoid:
+            self.spines_avoided.add(spine)
+        else:
+            self.spines_avoided.discard(spine)
         return self.reconcile(datapaths)
 
     def reconcile(self, datapaths: Dict[int, Any]):

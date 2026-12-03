@@ -56,7 +56,9 @@ DEFAULTS: Dict[str, Any] = {
     'switch_suspect_threshold': 0.6,
     'witness_windows': 3,
     'witness_min_packets': 20,
-    'witness_loss_ratio': 0.2,
+    'witness_loss_ratio': 0.05,   # per-window loss/disagreement threshold (calibrate: arm T0)
+    'witness_max_polls': 10,      # a quiet spine's window closes after this many polls anyway
+    'quarantine_hold_s': 15.0,    # quarantined this long before probation trials start
     'switch_trust_decay': 0.7,
     'probation_fraction': 0.05,
     'release_windows': 3,
@@ -78,10 +80,11 @@ def te_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
     for k in ('weight_load', 'weight_trust', 'weight_latency', 'epsilon', 'util_threshold',
               'expected_conn_kbps', 'initial_switch_trust', 'move_cooldown_s',
               'probe_interval_s', 'probe_timeout_s', 'switch_isolation_threshold', 'switch_suspect_threshold',
-              'witness_loss_ratio', 'switch_trust_decay', 'probation_fraction'):
+              'witness_loss_ratio', 'switch_trust_decay', 'probation_fraction',
+              'quarantine_hold_s'):
         s[k] = float(s[k])
     for k in ('d_choices', 'rebalance_persist', 'witness_windows', 'witness_min_packets',
-              'release_windows'):
+              'release_windows', 'witness_max_polls'):
         s[k] = int(s[k])
     if s['mode'] == 'load':
         s['weight_trust'] = 0.0
@@ -136,6 +139,7 @@ class Conn:
     moved_at: Optional[float] = None
     moves: int = 0
     rate_bps: float = 0.0
+    prior_spines: List[str] = field(default_factory=list)
 
     @property
     def key(self) -> Tuple[str, int]:
@@ -150,7 +154,10 @@ class SpineState:
     trust: float = 1.0
     band: str = BAND_FULL
     quarantined_at: Optional[float] = None
-    verdict: Optional[Dict[str, Any]] = None
+    verdict: Optional[Dict[str, Any]] = None     # last blaming verdict
+    last_verdict: Optional[str] = None           # last verdict of any kind
+    clean_streak: int = 0
+    quarantines: int = 0
 
 
 class TEState:
@@ -289,6 +296,8 @@ class TEState:
             if conn is None or conn.spine == spine:
                 return None
             old = conn.spine
+            if old is not None:
+                conn.prior_spines.append(old)
             conn.spine, conn.moved_at = spine, t
             conn.moves += 1
             self.reroutes.append((t, old or '', spine, reason))
@@ -390,6 +399,94 @@ class TEState:
             sp.connected = connected
             return sp
 
+    # ------------------------------------------------------ switch trust -- #
+    def apply_verdict(self, v) -> Optional[str]:
+        """Fold one hop-witness verdict into the spine's trust and band.
+        Returns the band transition it caused: 'quarantine', 'release',
+        'requarantine' (a probation spine misbehaved again) or None.
+
+        Trust is an EMA of per-window evidence: clean = 1, a blaming verdict
+        (drops / drops_hidden / counter_lie) = 0, anything else no update --
+        congestion, a single bad link and too-little-traffic are not evidence
+        about the switch. Quarantine when trust falls under the isolation
+        threshold OR a blaming verdict is confirmed (persisted for
+        witness_windows windows). Release from probation after
+        release_windows clean windows with trust back over the suspect line."""
+        from controller.hop_witness import BLAME
+        s = self.settings
+        with self._lock:
+            sp = self.spines.get(v.spine)
+            if sp is None:
+                return None
+            sp.last_verdict = v.verdict
+            d = s['switch_trust_decay']
+            if v.verdict in BLAME:
+                sp.trust = d * sp.trust
+                sp.verdict = v.as_dict()
+                sp.clean_streak = 0
+            elif v.verdict == 'clean':
+                sp.trust = d * sp.trust + (1.0 - d)
+                sp.clean_streak += 1
+            else:
+                return None
+            bad = v.verdict in BLAME and (v.confirmed or sp.trust < s['switch_isolation_threshold'])
+            if sp.band in (BAND_FULL, BAND_SUSPECT):
+                if bad:
+                    return self._quarantine(sp)
+                sp.band = BAND_SUSPECT if sp.trust < s['switch_suspect_threshold'] else BAND_FULL
+                return None
+            if sp.band == BAND_PROBATION:
+                if v.verdict in BLAME:
+                    self._quarantine(sp)
+                    return 'requarantine'
+                if sp.clean_streak >= s['release_windows'] and sp.trust >= s['switch_suspect_threshold']:
+                    sp.band = BAND_FULL
+                    sp.quarantined_at = None
+                    return 'release'
+            return None
+
+    def _quarantine(self, sp: SpineState) -> str:
+        sp.band = BAND_QUARANTINED
+        sp.quarantined_at = self._clock()
+        sp.quarantines += 1
+        sp.clean_streak = 0
+        return 'quarantine'
+
+    def tick_bands(self) -> List[str]:
+        """Quarantined spines whose hold has passed go to probation (trial
+        connections only). Returns the spines that moved."""
+        t = self._clock()
+        moved = []
+        with self._lock:
+            for sp in self.spines.values():
+                if (sp.band == BAND_QUARANTINED and sp.quarantined_at is not None
+                        and t - sp.quarantined_at >= self.settings['quarantine_hold_s']):
+                    sp.band = BAND_PROBATION
+                    sp.clean_streak = 0
+                    moved.append(sp.name)
+        return moved
+
+    def spine_blamed(self, spine: Optional[str]) -> bool:
+        sp = self.spines.get(spine) if spine else None
+        return sp is not None and sp.band in (BAND_QUARANTINED, BAND_PROBATION)
+
+    def path_blamed(self, conn: Conn) -> bool:
+        """Did this connection ride a spine that is now blamed? Used so a
+        task lost to a bad spine is not charged to its (honest) server."""
+        return any(self.spine_blamed(s) for s in [conn.spine] + conn.prior_spines)
+
+    def outcome_gap(self, spine: str, window_s: float = 30.0, min_tasks: int = 10) -> Optional[float]:
+        """Fallback witness from client reports: task success on the other
+        spines minus on this one, over the window. Published next to the
+        counter witness so the two can be compared; it blames nothing itself."""
+        t = self._clock()
+        mine = [ok for ts, ok in self.outcomes[spine] if t - ts <= window_s]
+        rest = [ok for name, d in self.outcomes.items() if name != spine
+                for ts, ok in d if t - ts <= window_s]
+        if len(mine) < min_tasks or len(rest) < min_tasks:
+            return None
+        return round(sum(rest) / len(rest) - sum(mine) / len(mine), 4)
+
     # ------------------------------------------------------------ views -- #
     def snapshot(self, window_s: float = 30.0) -> Dict[str, Any]:
         t = self._clock()
@@ -415,7 +512,10 @@ class TEState:
                     'tasks': len(outs),
                     'task_success': round(sum(outs) / len(outs), 4) if outs else None,
                     'verdict': sp.verdict,
-                    'rtt_ms': self.spine_rtt(name),
+                    'last_verdict': sp.last_verdict,
+                    'quarantines': sp.quarantines,
+                    'outcome_gap': self.outcome_gap(name, window_s),
+                    'latency_ms': self.spine_rtt(name),
                     'probe_loss': self.probe_loss(name),
                 })
             n = len(loads)
@@ -453,7 +553,7 @@ class TEState:
                 'local_share': round(recent.count(None) / len(recent), 4) if recent else 0.0,
                 'paths': [{
                     'spine': k[0], 'a': k[1], 'b': k[2],
-                    'rtt_ms': round(self.probe_rtt[k][0], 3) if k in self.probe_rtt else None,
+                    'latency_ms': round(self.probe_rtt[k][0], 3) if k in self.probe_rtt else None,
                     'loss': round(1.0 - sum(h) / len(h), 4) if h else None,
                 } for k, h in sorted(self.probe_hist.items())],
             }

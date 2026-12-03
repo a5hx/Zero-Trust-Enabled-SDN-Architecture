@@ -67,6 +67,7 @@ from controller.forwarding import build_forwarding, send_arp_reply
 from controller.te_state import TEState, te_settings
 from controller.path_selector import PathSelector
 from controller.probes import ETH_TYPE_PROBE, Prober
+from controller.hop_witness import HopWitness
 
 logger = logging.getLogger(__name__)
 
@@ -655,6 +656,14 @@ class TrustBalancerApp(app_manager.OSKenApp):
         self.te_cfg = te_settings(cfg)
         self.te: Optional[TEState] = TEState(self.fabric, self.te_cfg) if self.te_cfg['enabled'] else None
         self.path_selector: Optional[PathSelector] = PathSelector(self.te) if self.te else None
+        # Per-hop witness (controller/hop_witness.py): flow conservation at
+        # each spine from port counters, feeding switch trust. TE only.
+        self.hop_witness: Optional[HopWitness] = (
+            HopWitness(self.fabric, threshold=self.te_cfg['witness_loss_ratio'],
+                       min_packets=self.te_cfg['witness_min_packets'],
+                       windows=self.te_cfg['witness_windows'],
+                       max_polls=self.te_cfg['witness_max_polls'])
+            if self.te is not None else None)
         # Path latency/loss probes (controller/probes.py): TE only.
         self.prober: Optional[Prober] = (
             Prober(self.fabric, self.te, self._send_flow_mod,
@@ -927,6 +936,8 @@ class TrustBalancerApp(app_manager.OSKenApp):
         `react_ms` is controller time from the event to the last rule sent."""
         t0 = time.monotonic()
         rules = self.forwarding.on_link_state(self._datapaths, spine, leaf, up)
+        if self.hop_witness is not None:
+            self.hop_witness.reset(spine)
         moved = stranded = 0
         if self.te is not None:
             link = self.te.set_link_up(spine, leaf, up)
@@ -1798,6 +1809,8 @@ class TrustBalancerApp(app_manager.OSKenApp):
         return True
 
     def _te_on_ports(self, dpid: int, ports: List[Dict[str, Any]]) -> None:
+        if self.hop_witness is not None:
+            self.hop_witness.on_ports(dpid, ports)
         hot = self.te.on_port_stats(dpid, ports)
         if hot and self.te_cfg['rebalance'] and self.te_cfg['mode'] in ('load', 'full'):
             for link in hot:
@@ -1841,10 +1854,55 @@ class TrustBalancerApp(app_manager.OSKenApp):
         while True:
             hub.sleep(self.monitor_interval_s)
             self.te.reap(max_age)
+            if not getattr(self, '_teardown', False):
+                self._te_witness_step()
             snap = self.te.snapshot()
             if self.prober is not None:
                 snap['probes'] = self.prober.stats()
             self.bus.publish('te_snapshot', **snap)
+
+    def _te_witness_step(self) -> None:
+        """Close the hop-witness windows that have enough evidence, fold the
+        verdicts into switch trust, and act on any band change."""
+        if self.hop_witness is None:
+            return
+        thr = self.te_cfg['util_threshold']
+        hot = {sp: any(l.measured_util >= thr for l in self.te.links.values() if l.spine == sp)
+               for sp in self.te.spines}
+        for v in self.hop_witness.evaluate(hot):
+            change = self.te.apply_verdict(v)
+            sp = self.te.spines[v.spine]
+            if v.verdict != 'insufficient':
+                self.bus.publish('hop_witness', **v.as_dict(), trust=round(sp.trust, 4),
+                                 band=sp.band)
+            if change in ('quarantine', 'requarantine'):
+                self._on_switch_quarantine(v)
+            elif change == 'release':
+                self._on_switch_release(v.spine)
+        for name in self.te.tick_bands():
+            logger.warning("Spine %s on probation: trial connections only", name)
+            self.bus.publish('switch_probation', spine=name,
+                             trust=round(self.te.spines[name].trust, 4))
+
+    def _on_switch_quarantine(self, v) -> None:
+        t0 = time.monotonic()
+        rules = self.forwarding.on_spine_trust(self._datapaths, v.spine, avoid=True)
+        moved = self._resteer_off(v.spine, f'spine {v.spine} quarantined ({v.verdict})')
+        sp = self.te.spines[v.spine]
+        logger.warning("SWITCH QUARANTINE: %s verdict=%s loss=%.3f trust=%.3f -- "
+                       "%d connection(s) moved, %d forwarding rule(s) re-pointed",
+                       v.spine, v.verdict, v.loss, sp.trust, moved, len(rules))
+        self.bus.publish('switch_quarantine', spine=v.spine, verdict=v.verdict,
+                         evidence=v.as_dict(), trust=round(sp.trust, 4), moved=moved,
+                         rules_changed=len(rules),
+                         react_ms=round((time.monotonic() - t0) * 1000.0, 3))
+
+    def _on_switch_release(self, spine: str) -> None:
+        rules = self.forwarding.on_spine_trust(self._datapaths, spine, avoid=False)
+        sp = self.te.spines[spine]
+        logger.warning("SWITCH RECOVERED: %s trust=%.3f after probation", spine, sp.trust)
+        self.bus.publish('switch_recovered', spine=spine, trust=round(sp.trust, 4),
+                         rules_changed=len(rules))
 
     def _probe_loop(self) -> None:
         while not getattr(self, '_teardown', False):
@@ -2128,8 +2186,9 @@ class TrustBalancerApp(app_manager.OSKenApp):
         attributed to any known dispatch (stale, duplicate, or reaped)."""
         completed = self.state.complete_dispatch(client_ip, vip_src_port)
         te = getattr(self, 'te', None)
+        te_conn = None
         if te is not None:
-            te.complete(client_ip, vip_src_port, ok=(status == 'success'))
+            te_conn = te.complete(client_ip, vip_src_port, ok=(status == 'success'))
         witness = getattr(self, 'witness', None)
         if completed is not None and witness is not None:
             witness.on_report(client_ip, vip_src_port, completed.node_id, device_id,
@@ -2181,6 +2240,22 @@ class TrustBalancerApp(app_manager.OSKenApp):
                 "Report: %s task=%s on %s NOT CHARGED -- inherited from %s "
                 "(connection killed by that node's quarantine)",
                 device_id, status, node_id, completed.resteered_from,
+            )
+            return None
+
+        if (te_conn is not None and status != 'success' and completed.chargeable
+                and te.path_blamed(te_conn)):
+            # The task rode a spine the hop witness has since blamed. A lost
+            # task there is the path's fault until shown otherwise; charging it
+            # to the server would let one bad spine get honest servers
+            # quarantined. Successes are still charged (a server cannot gain
+            # from this), and the loss is still published, so PDR counts it.
+            self.bus.publish(
+                'report', device=device_id, node=node_id, status=status,
+                latency_ms=round(latency_ms, 2),
+                trust=round(self.state.trust_calc.get_score(node_id), 4),
+                charged=False, attribution='spine_blamed',
+                spines=[te_conn.spine] + te_conn.prior_spines,
             )
             return None
 

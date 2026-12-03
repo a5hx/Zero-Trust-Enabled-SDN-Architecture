@@ -14,15 +14,24 @@ fabric and times them:
   at priority 346 -- under every rule that decides on real traffic, and real
   traffic never carries that EtherType.
 
-RTT measured = channel(A) + fabric(A->X->B) + channel(B). The channel terms
-are taken out with OpenFlow echo round trips to A and B (half of each), so
+RTT measured = out(A) + fabric(A->X->B) + in(B), where out(A) is a PacketOut
+reaching A's port and in(B) is B's PacketIn reaching the controller. Those two
+terms are measured each round with a SELF-PROBE per leaf: a PacketOut on leaf
+L with action OFPP_TABLE, so L's own probe rule punts it straight back --
+the same PacketOut/PacketIn path as a real probe, minus the fabric. Then
 
-    path_ms ~= rtt - echo(A)/2 - echo(B)/2
+    path_ms ~= rtt - self(A)/2 - self(B)/2
 
 which is the one-way time through the fabric. On the smoke fabric (5 ms per
-leaf-spine link) that should read about 10 ms. It is an estimate: the echo and
-the probe do not see identical controller-side queueing, so it is clamped at
-zero and reported as an EMA.
+leaf-spine link) that should read about 10 ms.
+
+Why not OpenFlow echo: the first live run (27 Nov) corrected with echo RTTs
+read 12.0-13.6 ms on every spine alike. An echo is answered by the switch's
+connection handling; a probe goes through the datapath's upcall and PacketIn
+path, which costs ~2.5 ms more on OVS under Mininet. Echo stays as the
+fallback until a leaf's first self-probe returns. Either way it is an
+estimate (clamped at zero, reported as an EMA), and since the offset is
+common to every spine it never changes which path scores better.
 
 A probe not back within `probe_timeout_s` is lost. Loss is attributed to the
 path (spine + leaf pair), never to a server, and a path with a link known to be
@@ -108,6 +117,8 @@ class Prober:
         self.pending: Dict[int, _Pending] = {}
         self._echo_sent: Dict[int, float] = {}
         self.echo_ms: Dict[int, float] = {}          # dpid -> EMA of echo RTT
+        self.self_ms: Dict[int, float] = {}          # dpid -> EMA of self-probe RTT
+        self._self_pending: Dict[int, Tuple[int, float]] = {}   # seq -> (dpid, sent)
         self.sent = self.received = self.lost = self.ignored = 0
         self._round = 0
 
@@ -178,6 +189,22 @@ class Prober:
                     data=frame))
                 n += 1
         self.sent += n
+        # Self-probes: spine index 0, src == dst. Expire unanswered ones quietly
+        # (they calibrate; they are not path evidence).
+        for seq, (dpid, t) in list(self._self_pending.items()):
+            if now - t > self.timeout_s:
+                del self._self_pending[seq]
+        for li, leaf in enumerate(self.leaves):
+            dp = datapaths.get(self.fabric.switch(leaf).dpid)
+            if dp is None:
+                continue
+            self._seq = (self._seq + 1) & 0xFFFFFFFF
+            parser, ofproto = dp.ofproto_parser, dp.ofproto
+            self._self_pending[self._seq] = (dp.id, self._clock())
+            dp.send_msg(parser.OFPPacketOut(
+                datapath=dp, buffer_id=ofproto.OFP_NO_BUFFER, in_port=ofproto.OFPP_CONTROLLER,
+                actions=[parser.OFPActionOutput(ofproto.OFPP_TABLE)],
+                data=build_frame(self._seq, 0, li + 1, li + 1)))
         for dp in list(datapaths.values()):
             self._echo_sent[dp.id] = self._clock()
             dp.send_msg(dp.ofproto_parser.OFPEchoRequest(dp, data=b'ztsdn-probe'))
@@ -190,16 +217,30 @@ class Prober:
         if parsed is None:
             return False
         seq, sp_i, a_i, b_i = parsed
+        if sp_i == 0:
+            mine = self._self_pending.pop(seq, None)
+            if mine is not None and mine[0] == dp.id:
+                ms = (self._clock() - mine[1]) * 1000.0
+                prev = self.self_ms.get(dp.id)
+                self.self_ms[dp.id] = ms if prev is None else 0.7 * prev + 0.3 * ms
+            return True
         p = self.pending.pop(seq, None)
         if p is None or dp.id != self.fabric.switch(p.b).dpid:
             self.ignored += 1             # late (already counted lost) or misdelivered
             return True
         rtt = (self._clock() - p.sent) * 1000.0
-        ea = self.echo_ms.get(self.fabric.switch(p.a).dpid, 0.0)
-        eb = self.echo_ms.get(self.fabric.switch(p.b).dpid, 0.0)
+        ea = self.baseline_ms(self.fabric.switch(p.a).dpid)
+        eb = self.baseline_ms(self.fabric.switch(p.b).dpid)
         self.received += 1
         self.te.record_probe(p.spine, p.a, p.b, max(0.0, rtt - ea / 2.0 - eb / 2.0))
         return True
+
+    def baseline_ms(self, dpid: int) -> float:
+        """Controller<->switch round trip to subtract: the self-probe when one
+        has come back, else the echo, else nothing."""
+        if dpid in self.self_ms:
+            return self.self_ms[dpid]
+        return self.echo_ms.get(dpid, 0.0)
 
     def on_echo_reply(self, dp) -> None:
         t = self._echo_sent.pop(dp.id, None)
@@ -212,4 +253,6 @@ class Prober:
     def stats(self) -> Dict[str, Any]:
         return {'sent': self.sent, 'received': self.received, 'lost': self.lost,
                 'ignored': self.ignored, 'pending': len(self.pending),
-                'echo_ms': {str(k): round(v, 3) for k, v in self.echo_ms.items()}}
+                'echo_ms': {str(k): round(v, 3) for k, v in self.echo_ms.items()},
+                'self_ms': {str(k): round(v, 3) for k, v in self.self_ms.items()},
+                'baseline': 'self-probe' if self.self_ms else ('echo' if self.echo_ms else 'none')}

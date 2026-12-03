@@ -23,6 +23,11 @@ VIP_MAC = '02:00:00:00:99:01'
 # rather than in topology.py -- importing that would drag in Mininet.
 CX_IP = '10.0.99.254'
 
+# cx's data-plane MAC, set explicitly (Mininet would otherwise pick a random
+# one) so the leaf-spine forwarding rules and proxy ARP can name it without
+# learning. Locally administered, like VIP_MAC. Tree mode never reads it.
+CX_MAC = '02:00:00:00:99:fe'
+
 _SRV_RE = re.compile(r'^srv(\d+)$')
 
 

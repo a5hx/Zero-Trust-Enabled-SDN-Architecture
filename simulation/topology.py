@@ -21,7 +21,8 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from simulation.addressing import CX_IP, iot_ip, iot_mac, srv_ip, srv_mac
+from simulation.addressing import CX_IP, CX_MAC
+from simulation.fabric import LEAFSPINE, build_fabric
 from security.admin_auth import admin_headers, derive_device_key, resolve_shared_key_hex
 
 logger = logging.getLogger(__name__)
@@ -53,11 +54,13 @@ CX_PREFIX = 24  # CX_IP comes from addressing.py -- the controller needs it too
 
 
 class ZeroTrustTopo(Topo):  # type: ignore[misc]
-    """3-tier SDN topology: core switch → edge switches → IoT devices.
+    """SDN topology built from simulation/fabric.py (`topology.kind`).
 
-    Tier 0: 1 core OVSSwitch (s0)
-    Tier 1: num_edge_nodes edge switches (s1..sN), each with one edge server
-    Tier 2: num_iot_devices IoT hosts, round-robin attached to edge switches
+    tree (default): 1 core OVSSwitch (s0) -> num_edge_nodes edge switches
+        (s1..sN), each with one edge server -> num_iot_devices IoT hosts,
+        round-robin attached to the edge switches.
+    leafspine: the same leaves, servers and devices, with s0 as spine 1 and
+        extra spines s{N+1}.. ; every leaf links to every spine.
 
     Every switch gets an explicit, distinct, nonzero DPID -- s0 defaults to
     dpid=0 otherwise, which some OVS versions reject or mishandle (see
@@ -76,7 +79,8 @@ class ZeroTrustTopo(Topo):  # type: ignore[misc]
         n_iot: int = cfg['simulation']['num_iot_devices']
         n_mal: int = cfg['simulation']['num_malicious']
 
-        edge_switches: List[Any] = []
+        fab = build_fabric(cfg)
+        self.fabric = fab
         self.edge_servers: List[Any] = []
         self.iot_to_edge: Dict[str, int] = {}
         # The link parameters this run actually applied, recorded at the moment
@@ -88,39 +92,42 @@ class ZeroTrustTopo(Topo):  # type: ignore[misc]
         # so "distance to sink" is a measured-input number rather than a guess.
         self.link_params: List[Dict[str, Any]] = []
 
-        def link(a: Any, b: Any, delay_ms: int, bw_mbps: int) -> None:
-            # delay is formatted exactly as the literals it replaced ('2ms',
-            # '5ms', '<n>ms') so tc sees a byte-identical argument.
-            self.addLink(a, b, cls=TCLink, delay=f'{delay_ms}ms', bw=bw_mbps)
+        # Every switch gets an explicit, distinct, nonzero dpid (s0 = 1, not
+        # Mininet's default 0). failMode is pinned to 'secure' -- Mininet's
+        # default already, but a leaf-spine fabric has loops, and 'standalone'
+        # would turn a controller outage into a broadcast storm.
+        nodes: Dict[str, Any] = {}
+        for sw in fab.switches:
+            nodes[sw.name] = self.addSwitch(
+                sw.name, cls=OVSSwitch, protocols='OpenFlow13',
+                dpid='%016x' % sw.dpid, failMode='secure',
+            )
+        for h in fab.hosts:
+            nodes[h.name] = self.addHost(h.name, ip=f'{h.ip}/8', mac=h.mac)
+            if h.kind == 'server':
+                self.edge_servers.append(nodes[h.name])
+            else:
+                self.iot_to_edge[h.name] = fab.switch(h.leaf).dpid - 1
+
+        # Links in fabric order, with the fabric's port numbers passed
+        # explicitly so the controller (which reads the same fabric) knows
+        # every port without discovery. delay is formatted exactly as the
+        # literals it replaced ('2ms', '5ms', '<n>ms') so tc sees a
+        # byte-identical argument; the IoT delay is drawn here, one
+        # randint(1, 10) per device in device order, as before.
+        for lk in fab.links:
+            delay_ms = lk.delay_ms if lk.delay_ms is not None else random.randint(1, 10)
+            self.addLink(
+                nodes[lk.a], nodes[lk.b], port1=lk.port_a, port2=lk.port_b,
+                cls=TCLink, delay=f'{delay_ms}ms', bw=lk.bw_mbps,
+            )
             self.link_params.append({
-                'a': str(a), 'b': str(b),
-                'delay_ms': float(delay_ms), 'bw_mbps': float(bw_mbps),
+                'a': lk.a, 'b': lk.b,
+                'delay_ms': float(delay_ms), 'bw_mbps': float(lk.bw_mbps),
             })
 
-        # Core switch. dpid=1 (not the Mininet default of 0).
-        core = self.addSwitch('s0', cls=OVSSwitch, protocols='OpenFlow13', dpid='%016x' % 1)
-
-        # Edge switches + servers
-        for i in range(1, n_edge + 1):
-            sw = self.addSwitch(
-                f's{i}', cls=OVSSwitch, protocols='OpenFlow13', dpid='%016x' % (i + 1),
-            )
-            srv = self.addHost(f'srv{i}', ip=f'{srv_ip(i)}/8', mac=srv_mac(i))
-            link(sw, srv, delay_ms=2, bw_mbps=100)
-            link(core, sw, delay_ms=5, bw_mbps=1000)
-            edge_switches.append(sw)
-            self.edge_servers.append(srv)
-
-        # IoT devices — last n_mal are malicious
-        self.malicious_ids = []
-        for j in range(1, n_iot + 1):
-            is_mal = j > (n_iot - n_mal)
-            h = self.addHost(f'iot{j}', ip=f'{iot_ip(j)}/8', mac=iot_mac(j))
-            sw_idx = (j - 1) % n_edge
-            link(h, edge_switches[sw_idx], delay_ms=random.randint(1, 10), bw_mbps=10)
-            self.iot_to_edge[f'iot{j}'] = sw_idx + 1
-            if is_mal:
-                self.malicious_ids.append(f'iot{j}')
+        # IoT devices -- the last n_mal are malicious
+        self.malicious_ids = [f'iot{j}' for j in range(1, n_iot + 1) if j > (n_iot - n_mal)]
 
         logger.info(
             "Topology built: %d edge nodes, %d IoT devices (%d malicious)",
@@ -139,7 +146,9 @@ def _add_cx_node(net: Any, core_switch: Any) -> Any:
     to already exist, which only happens once Mininet has configured links.
     """
     cx = net.addHost(CX_NAME, cls=Node, ip=None, inNamespace=False)
-    link = net.addLink(cx, core_switch, cls=TCLink, bw=1000)
+    # Deterministic MAC: leaf-spine forwarding (controller/forwarding.py)
+    # installs a rule for it and proxy-ARPs for it, with no learning.
+    link = net.addLink(cx, core_switch, cls=TCLink, bw=1000, addr1=CX_MAC)
     # addLink() after net.start() builds the veth pair but does *not* add the
     # switch end to the OVS bridge -- that only happens inside start(). Without
     # this attach the link looks perfectly healthy from the host (cx-eth0 is up,
@@ -519,6 +528,29 @@ def _stop_trust_agents(net: Any, cfg: Dict[str, Any]) -> None:
         net.get(f'iot{j}').cmd('pkill -f simulation.iot_client 2>/dev/null')
 
 
+def _check_fail_modes(net: Any, fabric: Any) -> None:
+    """Every switch must be in fail mode 'secure': with no controller it keeps
+    its rules and waits. 'standalone' makes it a flooding learning switch, which
+    on the leaf-spine loops is a broadcast storm. Fatal for leafspine, a warning
+    for the tree (where it is merely not what we configured)."""
+    wrong = []
+    for sw in fabric.switches:
+        try:
+            mode = net.get(sw.name).vsctl('get-fail-mode', sw.name).strip()
+        except Exception as exc:  # noqa: BLE001
+            mode = f'unknown ({exc})'
+        if mode != 'secure':
+            wrong.append(f'{sw.name}={mode or "unset"}')
+    if not wrong:
+        logger.info("All %d switches in fail mode 'secure'", len(fabric.switches))
+        return
+    msg = f"switches not in fail mode 'secure': {', '.join(wrong)}"
+    if fabric.kind == LEAFSPINE:
+        net.stop()
+        raise RuntimeError(msg + " -- refusing to run a looped fabric that could storm")
+    logger.warning(msg)
+
+
 def _auditor_controller(cfg: dict):
     """(ip, port) of the read-only auditor controller (controller/auditor.py),
     or None. Only when `controller.auditor.address` is set: every existing
@@ -571,6 +603,13 @@ def run_topology(cfg: Dict[str, Any], interactive: bool = False) -> None:
     trust_mode = 'controller' in cfg
 
     topo = ZeroTrustTopo(cfg=cfg)
+    if topo.fabric.kind == LEAFSPINE and not trust_mode:
+        # Only TrustBalancerApp has the no-flood forwarding (controller/
+        # forwarding.py). The baseline / learning-switch controllers flood,
+        # and in a fabric with loops that is a broadcast storm.
+        raise RuntimeError(
+            "topology.kind: leafspine needs the trust controller (a `controller:` "
+            "block); a flooding learning switch would storm on the spine loops")
 
     net = Mininet(
         topo=topo,
@@ -593,6 +632,7 @@ def run_topology(cfg: Dict[str, Any], interactive: bool = False) -> None:
         logger.info("Second (auditor) controller at %s:%d", *auditor)
     net.start()
     logger.info("Mininet network started")
+    _check_fail_modes(net, topo.fabric)
 
     if trust_mode:
         _add_cx_node(net, net.get('s0'))

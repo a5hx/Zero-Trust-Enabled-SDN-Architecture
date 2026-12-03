@@ -1969,6 +1969,21 @@ function log(ev) {
       break;
     }
     case 'switch_down': desc = `switch <b>${esc(ev.switch || ev.dpid)}</b> lost its controller connection`; break;
+    case 'hop_witness':
+      desc = `witness: spine <b>${esc(ev.spine)}</b> ${esc(ev.verdict)}`
+           + ` — ${ev.packets_in} pkts in, loss ${(100 * ev.loss).toFixed(1)}%`
+           + (ev.up_gap || ev.dn_gap ? `, counter disagreement ${(100 * Math.max(ev.up_gap, ev.dn_gap)).toFixed(1)}%` : '')
+           + (ev.bad_links && ev.bad_links.length ? ` on ${ev.bad_links.map(esc).join(', ')}` : '')
+           + (ev.confirmed ? ' — <b>confirmed</b>' : ev.streak ? ` (${ev.streak} window${ev.streak > 1 ? 's' : ''})` : '')
+           + ` · trust ${ev.trust.toFixed(2)}`;
+      break;
+    case 'switch_quarantine':
+      desc = `<span style="color:var(--bad)">SPINE QUARANTINED</span> <b>${esc(ev.spine)}</b> — ${esc(ev.verdict)}, `
+           + `loss ${(100 * ev.evidence.loss).toFixed(1)}% over ${ev.evidence.packets_in} pkts; `
+           + `${ev.moved} connection(s) moved, ${ev.rules_changed} forwarding rule(s) re-pointed in ${ev.react_ms} ms`;
+      break;
+    case 'switch_probation': desc = `spine <b>${esc(ev.spine)}</b> on probation — trial connections only (trust ${ev.trust.toFixed(2)})`; break;
+    case 'switch_recovered': desc = `spine <b>${esc(ev.spine)}</b> <span style="color:var(--good)">recovered</span> — back in full use (trust ${ev.trust.toFixed(2)})`; break;
     case 'reroute':
       desc = `${ev.client_ip}:${ev.client_port} re-steered <b>${ev.from_node}</b> → `
            + `<b>${ev.to_node}</b> (${ev.resteer_ms} ms after collapse)`;
@@ -2275,6 +2290,17 @@ function handle(ev) {
       scheduleFabricRender();
       return;   // every poll: too frequent to log
 
+    // Per-hop witness. Clean verdicts arrive every window per spine: they
+    // update nothing on screen (the snapshot carries trust) and are not logged.
+    case 'hop_witness':
+      if (ev.verdict === 'clean') return;
+      break;
+    case 'switch_quarantine':
+    case 'switch_probation':
+    case 'switch_recovered':
+      scheduleFabricRender();
+      break;
+
     case 'flow_stats':
       S.flows = S.flows.filter(f => f.dpid !== ev.dpid).concat(ev.rules)
                        .sort((a, b) => a.dpid - b.dpid || a.table - b.table || b.priority - a.priority);
@@ -2501,6 +2527,12 @@ function chartIngest(ev) {
       break;
     case 'path_reroute':
       b.moved++;
+      break;
+    case 'switch_quarantine':
+    case 'switch_recovered':
+      CH.fabricMarks.push({ at: Math.floor((ts - CH.t0) / BUCKET_S),
+                            label: `${ev.spine} ${ev.type === 'switch_quarantine' ? 'quarantined' : 'recovered'}` });
+      if (CH.fabricMarks.length > 50) CH.fabricMarks.shift();
       break;
     case 'link_state': {
       // Mark failures, and recoveries of something marked failed. The spine
@@ -2821,8 +2853,8 @@ function fabricChartDefs() {
       unit: '%', series: [{ name: 'MLU', color: FABRIC_NEUTRAL, f: b => b.mlu === null ? null : 100 * b.mlu }] },
     { key: 'sp_trust', title: 'Switch trust', sub: 'T_switch per spine (per-hop witness)' + more,
       unit: '', max: 1, series: per((b, sp) => { const x = spineOf(b, sp); return x ? x.trust : null; }) },
-    { key: 'sp_rtt', title: 'Path latency per spine', sub: 'probe one-way estimate, mean over leaf pairs (RTT minus switch echo)' + more,
-      unit: 'ms', series: per((b, sp) => { const x = spineOf(b, sp); return x && x.rtt_ms != null ? x.rtt_ms : null; }) },
+    { key: 'sp_rtt', title: 'Path latency per spine', sub: 'probe one-way estimate, mean over leaf pairs (round trip minus each end switch\'s self-probe)' + more,
+      unit: 'ms', series: per((b, sp) => { const x = spineOf(b, sp); return x && x.latency_ms != null ? x.latency_ms : null; }) },
     { key: 'sp_loss', title: 'Probe loss per spine', sub: 'share of probes through the spine not back within the timeout' + more,
       unit: '%', max: 100, series: per((b, sp) => { const x = spineOf(b, sp); return x && x.probe_loss != null ? 100 * x.probe_loss : null; }) },
     { key: 'moved', title: 'Connections moved', sub: 'live connections re-steered between spines (failure, congestion, quarantine)',
@@ -3846,12 +3878,16 @@ function renderFabricLoad() {
         <div style="width:${(sp.share * 100).toFixed(1)}%;height:100%;background:var(--accent);border-radius:3px"></div></div>
         <span class="m">${(sp.share * 100).toFixed(0)}% of new</span></td>
       <td class="num" style="color:${utilColor(sp.max_util)}">${pct(sp.max_util)}</td>
-      <td class="num">${sp.rtt_ms == null ? '—' : sp.rtt_ms + ' ms'}${sp.probe_loss ? ` <span style="color:var(--bad)">loss ${pct(sp.probe_loss)}</span>` : ''}</td>
+      <td class="num">${sp.latency_ms == null ? '—' : sp.latency_ms + ' ms'}${sp.probe_loss ? ` <span style="color:var(--bad)">loss ${pct(sp.probe_loss)}</span>` : ''}</td>
       <td class="num">${sp.task_success == null ? '—' : pct(sp.task_success)} <span class="m">(${sp.tasks})</span></td>
-      <td>${sp.verdict ? `<span class="chip bad">${esc(sp.verdict.verdict || '')}</span>` : '<span class="m">—</span>'}</td>
+      <td>${sp.last_verdict && sp.last_verdict !== 'clean' && sp.last_verdict !== 'insufficient'
+            ? `<span class="chip ${['drops', 'drops_hidden', 'counter_lie'].includes(sp.last_verdict) ? 'bad' : 'warn'}">${esc(sp.last_verdict)}</span>`
+            : sp.last_verdict ? `<span class="m">${esc(sp.last_verdict)}</span>` : '<span class="m">—</span>'}
+          ${sp.quarantines ? `<span class="m">· quarantined ${sp.quarantines}×</span>` : ''}
+          ${sp.outcome_gap != null && sp.outcome_gap > 0.05 ? `<span class="m" title="task success on the other spines minus this one (client reports); published beside the counter witness, blames nothing itself">· outcome gap ${(100 * sp.outcome_gap).toFixed(0)}%</span>` : ''}</td>
     </tr>`).join('');
     table = `<table><tr><th>spine</th><th>state</th><th>trust</th><th>conns</th><th>load</th><th>path share</th>
-      <th>max link util</th><th>probe RTT</th><th>task success</th><th>witness</th></tr>${body}</table>`;
+      <th>max link util</th><th>path latency</th><th>task success</th><th>witness</th></tr>${body}</table>`;
   } else {
     const loads = fab.map(fabricLinkBps);
     const total = loads.reduce((a, v) => a + (v || 0), 0);
@@ -3872,7 +3908,7 @@ function renderFabricLoad() {
   const pr = snap && snap.probes;
   const probes = pr ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">Path probes:
        ${pr.sent} sent, ${pr.received} back, <span style="${pr.lost ? 'color:var(--bad)' : ''}">${pr.lost} lost</span>,
-       ${pr.pending} in flight. Latency is the probe round trip minus half the OpenFlow echo time to each end switch.</div>` : '';
+       ${pr.pending} in flight. Latency is the probe round trip minus half of each end leaf\'s self-probe (the same PacketOut/PacketIn path with no fabric links).</div>` : '';
   document.getElementById('te').innerHTML = head + metrics + table + probes
     + `<div style="font-size:10px;color:var(--muted);margin-top:6px">Load and utilisation are OFPPortStats counters at each spine port;
        utilisation is per direction against the configured link rate (the switch cannot report a tc-imposed rate).</div>`;

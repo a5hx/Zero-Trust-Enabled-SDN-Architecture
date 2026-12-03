@@ -141,7 +141,7 @@ def _snap(ts, bps=(6e6, 2e6, 1e6), trust=(1.0, 1.0, 0.5), mlu=0.3):
     sp = [{'spine': s, 'dpid': d, 'connected': True, 'trust': t,
            'band': 'full' if t > 0.6 else 'suspect', 'conns': 2, 'bps': b, 'max_util': mlu,
            'links_up': 4, 'links': 4, 'share': 0.33, 'tasks': 10, 'task_success': 1.0,
-           'verdict': None, 'rtt_ms': None, 'probe_loss': None}
+           'verdict': None, 'latency_ms': None, 'probe_loss': None}
           for s, d, b, t in zip(('s0', 's5', 's6'), (1, 6, 7), bps, trust)]
     links = [{'spine': s, 'leaf': l, 'up': True, 'tx_bps': 0, 'rx_bps': 0, 'util': 0.0,
               'capacity_mbps': 1000.0} for s in ('s0', 's5', 's6') for l in ('s1', 's2', 's3', 's4')]

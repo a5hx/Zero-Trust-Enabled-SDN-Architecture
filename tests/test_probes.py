@@ -79,7 +79,7 @@ def test_rules_spines_forward_leaves_punt():
 def test_tick_probes_every_up_path_through_the_right_uplink():
     fab, te, pr, dps, _, _ = _setup()
     assert pr.tick(dps) == 6 * 3
-    outs = _packet_outs(dps)
+    outs = [(d, po) for d, po in _packet_outs(dps) if parse_frame(po.data)[1] != 0]
     assert len(outs) == 18
     for dpid, po in outs:
         seq, sp_i, a_i, b_i = parse_frame(po.data)
@@ -137,9 +137,9 @@ def test_snapshot_has_per_path_latency_and_loss():
     te.record_probe('s0', 's1', 's2', None)
     snap = te.snapshot()
     (path,) = snap['paths']
-    assert path == {'spine': 's0', 'a': 's1', 'b': 's2', 'rtt_ms': 9.0, 'loss': 0.5}
+    assert path == {'spine': 's0', 'a': 's1', 'b': 's2', 'latency_ms': 9.0, 'loss': 0.5}
     s0 = next(s for s in snap['spines'] if s['spine'] == 's0')
-    assert s0['rtt_ms'] == 9.0 and s0['probe_loss'] == 0.5
+    assert s0['latency_ms'] == 9.0 and s0['probe_loss'] == 0.5
 
 
 def test_controller_consumes_probes_and_only_its_own_echoes(tmp_path, monkeypatch):
@@ -182,3 +182,35 @@ def test_probe_interval_zero_disables(tmp_path, monkeypatch):
     monkeypatch.setenv('ZTSDN_CONFIG', str(p))
     from controller.trust_balancer import TrustBalancerApp
     assert TrustBalancerApp().prober is None
+
+
+def test_self_probe_is_the_baseline_once_it_returns():
+    """27 Nov live run: echo-corrected latency read 12.0-13.6 ms on 5+5 ms
+    links -- echo misses the ~2.5 ms PacketOut/PacketIn path cost."""
+    fab, te, pr, dps, clock, _ = _setup()
+    pr.tick(dps)
+    selfs = [(d, po) for d, po in _packet_outs(dps) if parse_frame(po.data)[1] == 0]
+    assert len(selfs) == 4
+    for dpid, po in selfs:
+        assert [a.port for a in po.actions] == [OFP.OFPP_TABLE]
+        seq, _, a, b = parse_frame(po.data)
+        assert a == b == ['s1', 's2', 's3', 's4'].index(fab.switch_by_dpid(dpid).name) + 1
+    clock.t += 0.004
+    for dp in dps.values():
+        pr.on_echo_reply(dp)                                  # echo: 4 ms
+    clock.t += 0.002
+    for dpid, po in selfs:
+        assert pr.on_packet_in(dps[dpid], po.data) is True    # self-probe: 6 ms
+    assert pr.baseline_ms(selfs[0][0]) == pytest.approx(6.0)
+    assert pr.stats()['baseline'] == 'self-probe'
+    seq, p = next(iter(pr.pending.items()))
+    clock.t = pr.pending[seq].sent + 0.016                    # 16 ms round trip
+    pr.on_packet_in(dps[fab.switch(p.b).dpid], build_frame(seq, 1, 0, 0))
+    assert te.path_latency(p.spine, p.a, p.b) == pytest.approx(10.0)   # 16 - 3 - 3
+    # A self-probe answered by the wrong switch calibrates nothing.
+    pr.tick(dps)
+    d0, po0 = [(d, po) for d, po in _packet_outs(dps) if parse_frame(po.data)[1] == 0][-1]
+    other = next(d for d in dps if d != d0)
+    before = dict(pr.self_ms)
+    pr.on_packet_in(dps[other], po0.data)
+    assert pr.self_ms == before

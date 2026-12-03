@@ -113,6 +113,15 @@ class PortStatsPoller:
                     'total_bps': round(tx_bps + rx_bps, 1),
                     'tx_bytes': stat.tx_bytes, 'rx_bytes': stat.rx_bytes,
                 }
+                # Packet counters: the per-hop witness (controller/hop_witness.py)
+                # checks flow conservation in packets. Every OFPPortStats carries
+                # them; if one ever does not, leave them out rather than report
+                # 0 -- the witness skips a port without them instead of reading
+                # silence as traffic that vanished.
+                for f in ('tx_packets', 'rx_packets', 'tx_dropped', 'rx_dropped'):
+                    v = getattr(stat, f, None)
+                    if v is not None:
+                        entry[f] = v
                 self._current[key] = entry
                 ports.append(entry)
 
