@@ -62,9 +62,8 @@
     \IfFileExists{logo.png}{\includegraphics[width=4.6cm]{logo.png}}{}
     \vspace{0.06cm}
 
-    {\large \textbf{\textcolor{amritaMaroon}{What Catches a Lie That Works?}}}\\[1pt]
-    {\footnotesize \textcolor{amritaMaroon}{Trust Scores, Anomaly Gates and Load-Misreporting Servers in Zero-Trust Edge Load Balancing}}\\[3pt]
-    {\scriptsize Planned thesis title: \textit{Zero-Trust Load Balancing for Multi-Controller SDN in Edge Networks}}\\[3pt]
+    {\large \textbf{\textcolor{amritaMaroon}{Zero-Trust Load Balancing for SDN Edge Networks:\\[-1pt]
+    Verifying the Servers, the Switches and the Controller}}}\\[3pt]
     {\footnotesize \textbf{23CSE498 Project Phase 2: Final Review} \quad | \quad \textbf{Team Number: 50}}\\
     \vspace{0.08cm}
 
@@ -130,7 +129,7 @@
       \begin{itemize}\itemsep4pt
         \item Zero Trust (NIST SP 800-207) requires continuous verification but does not say how a control plane should verify the servers it sends work to.
         \item Edge load balancers rank servers on \textbf{self-reported} load. Trust-aware schemes add a trust score and a quarantine threshold.
-        \item A server that misreports its load can attract traffic it then drops or serves slowly. Misreporting attacks on SDN load balancers are documented (Burke et al.\ 2023; Yu et al.\ 2024).
+        \item A server that under-reports its load can draw extra work. Load misreporting is documented against SDN switches (Burke et al.\ 2023; Yu et al.\ 2024); we study the server-side counterpart.
         \item \textbf{Our question:} which mechanism actually catches each kind of lie, and what does the lie gain before it is caught?
       \end{itemize}
     \end{column}
@@ -184,8 +183,8 @@
 \begin{frame}{How we measured it}
   \footnotesize
   \begin{itemize}\itemsep4pt
-    \item Every result is from \textbf{live runs} on the emulated network, about 300 s each, \textbf{five runs per arm}.
-    \item From the liar experiment on, each batch was scored against a \textbf{prediction committed before it ran}; the outcome files record where a prediction failed.
+    \item Every result is from \textbf{live runs} on the emulated network, about 320 s each, \textbf{five runs per arm}.
+    \item From the threshold sweep on, each batch was scored against a \textbf{prediction committed before it ran}; the outcome files record where a prediction failed.
     \item Continuous results: mean and two-sided 95\% Student-t interval over runs. Yes/no results: $k/n$ with a Wilson interval ($5/5 = [57\%, 100\%]$, $0/5 = [0\%, 43\%]$).
   \end{itemize}
   \vspace{4pt}
@@ -344,8 +343,8 @@
         One server throttled to 25\% & \good{0} \\
         One server throttled to 10\% & 1 run of 5, 3.6 s \\
         \midrule
-        Sybil on slow hardware & contained 5/5, 9.0 s \\
-        Sybil on fast hardware & contained 5/5, 8.4 s \\
+        srv3 load misreporter, slow class & contained 5/5, 9.0 s \\
+        srv3 load misreporter, fast class & contained 5/5, 8.4 s \\
         \bottomrule
       \end{tabular}\\[4pt]
       \src{NUMBERS.md, \S VII-F}
@@ -516,7 +515,7 @@
         \midrule
         Honest latency, mean & 105.0 ms & \good{91.7 ms} \\
         Honest latency, p95 & 177.7 ms & \good{139.4 ms} \\
-        Tasks served to flooder & 8,951 & \good{292.8} \\
+        Tasks served to flooder & 8,951 & \good{293} \\
         Honest devices throttled & & \good{0} \\
         \bottomrule
       \end{tabular}\\[4pt]

@@ -60,18 +60,18 @@ edge. In a five-run-per-arm ablation the score never isolated two attackers
 that complete every task while the gate isolated both every time; a threshold
 sweep shows the score can, but only within a band a few hundredths wide and
 $3.4$--$20\times$ more slowly. Those attackers were slow, so the gate caught
-slowness, not a lie. In 80 further runs, each against a prediction
-registered first, a liar serving at honest speed with internally consistent
-claims gains nothing, while one that lies only in the instantaneous load
-figure the router ranks on, with a truthful busy-time counter, wins $4.0$
-points of excess traffic and is never caught; ranking on the
-verified figure closes the hole at no measured honest cost. Emulated mixed
-hardware is not mistaken for lying; switch counters joined with client reports
-name the lying party in 25 of 25 runs; attestation stops a tampered server
-before it serves; and ledger replicas that replay the trust arithmetic reject
-every forged score, yet a controller forging evidence passes them and blinds
-its own detectors. Only the switches expose it; acting on their verdicts restores
-honest task success from 82\% to 99\%.
+slowness, not a lie. In 80 more runs, each batch scored against a prediction
+registered beforehand, a liar serving at honest speed with consistent claims
+gained nothing. A split-claim liar (zero in the load figure the router ranks
+on, truth in its busy-time counter) drew $4.0$ points of excess traffic
+undetected; routing on the verified figure took that back at no honest cost
+we could measure. Emulated mixed hardware was not mistaken for lying.
+Per-connection switch counters, checked against client reports, named the
+liar in 25 of 25 runs. Attestation refused a tampered server before its first
+task. Ledger replicas replaying the trust arithmetic rejected every forged
+score, yet a controller forging the evidence got past them and blinded its own
+detectors. The switches caught it, and once their verdicts could act, honest
+task success went from 82\% to 99\%.
 \end{abstract}
 
 \keywords{Zero Trust, software-defined networking, edge computing, trust-aware
@@ -81,36 +81,35 @@ load balancing, ablation study, OpenFlow, anomaly detection}
 \section{Introduction}
 % ===========================================================================
 
-Edge computing distributes work onto many small, physically exposed,
-heterogeneously owned machines. Three facts collide there. The perimeter model
-fails, because a node \emph{inside} the network can be compromised, rented,
-misconfigured, or merely selfish, while classical balancers assume every
-backend is honest about its state and faithfully does its work. Self-reported
-telemetry is the norm and is trivially gameable: orchestrators schedule on what
-a node says about itself, so a node that under-reports load attracts traffic.
-And Zero Trust~\cite{rose2020zta} is policy, not implementation, at the network
-layer --- it says \emph{never trust, always verify, continuously}, but not how
-a control plane verifies infrastructure nodes, as opposed to users, and turns
-that verdict into a forwarding decision.
+Edge computing pushes work onto small machines that sit in exposed places and
+belong to many owners. The perimeter model breaks there: a node \emph{inside}
+the network may be compromised, rented, misconfigured or just selfish, yet
+classical balancers assume each backend reports its state honestly and does
+its work. Telemetry is self-reported and easy to game; orchestrators schedule
+on what a node says about itself, so under-reporting load pulls in traffic.
+And at the network layer Zero Trust~\cite{rose2020zta} is policy with no
+implementation attached. \emph{Never trust, always verify, continuously}
+leaves open how a control plane verifies infrastructure nodes (not users) and
+how the verdict reaches the forwarding table.
 
-The common answer is a \emph{trust score}: a weighted combination of
-service-derived features --- task outcomes, latency, the gap between claimed
-and observed load --- smoothed over time and compared against an isolation
+Most proposals answer with a \emph{trust score}: task outcomes, latency, the
+gap between claimed and observed load and similar service-derived features,
+weighted, smoothed over time and held against an isolation
 threshold~\cite{huang2024trustmultitier,ali2023ztmec}. We implemented exactly
 such a score, and then asked the question an ablation asks: \emph{if we remove
 everything except the score, what stops working?}
 
 An adversary that misreports its load but completes every task it accepts
-keeps its outcome-derived features near their maxima. Only the terms with the
-smallest weights can move against it, so its score settles well above zero. In
-15 live runs at our shipped threshold the score of such an adversary never
-crossed it. Raising the threshold does make the score fire, and a live sweep
-measures what that costs: the threshold must sit within a few hundredths of
-where honest servers fall under load, and even then the score is several times
-slower than an independent gate. Score-based and criteria-based trust
-algorithms are the two variants NIST SP~800-207 describes~\cite{rose2020zta};
-our system is a hybrid of the two, and this paper measures what each part
-buys.
+keeps its outcome-derived features near their maxima. It can be penalised only
+through the terms with the smallest weights, and its score therefore stays
+well above zero. Across 15 live runs at our shipped threshold, the score of
+such an adversary did not fall below the threshold even once. Raising the
+threshold does make the score fire, and a live sweep measures what that costs:
+the threshold must sit within a few hundredths of where honest servers fall
+under load, and even then the score is several times slower than an
+independent gate. Score-based and criteria-based trust algorithms are the two
+variants NIST SP~800-207 describes~\cite{rose2020zta}; our system is a hybrid
+of the two, and this paper measures what each part buys.
 
 That adversary, however, turned out to be slow, and its lie did not attract
 traffic (\S\ref{sec:analysis:conservative}): the gate had caught a slow
@@ -150,45 +149,49 @@ verified figure closes it.
   \S\ref{sec:res:witness}). Emulated mixed hardware and throttling cause no
   false quarantines at the shipped load (one of 3.6\,s at a 10\% throttle, in
   1 of 5 runs). The switches' own counters, joined per connection with the
-  clients' reports, name which party lies --- a dropping server, a hiding
-  switch, a badmouthing client, or a dropper covered by one colluding switch
-  --- in 25 of 25 runs, with no honest party ever blamed.
+  clients' reports, identified the lying party in 25 of 25 runs, whether it
+  was a dropping server, a hiding switch, a badmouthing client, or a dropper
+  covered by one colluding switch. No honest party was ever blamed.
 
 \item \textbf{Attestation beside behaviour} (\S\ref{sec:res:attest}). A
   server is admitted only on a signed measurement of the code it runs, taken
-  from outside the process. A tampered server was refused in 5 of 5 runs and
-  handed no work; unattested, the same server took 6--25 connections before
-  the gate caught it. A server compromised at run time passed every quote and
-  only behaviour caught it.
+  from outside the process. With attestation on, a tampered server was refused
+  in all 5 runs and received no work. Without attestation, the same server
+  received 6--25 connections before the gate caught it. A server compromised
+  at run time passed all 42 of its quotes and fell to the behavioural tells
+  instead.
 
 \item \textbf{Replicas that check the controller} (\S\ref{sec:res:ledger}).
-  Ledger replicas that replay the trust arithmetic reject every forged score
-  that reaches them (5\,478 records, none falsely), though routing still acts
-  on it. A controller that forges the evidence instead passes them and blinds
-  its own detectors (honest task success 82.6\%); only the switch witness
-  exposed it.
+  Replaying the trust arithmetic, ledger replicas rejected every forged score
+  that reached them (5\,478 records) and no honest record, though routing kept
+  using the forged scores. A controller forging the evidence instead got its
+  records accepted and blinded its own detectors (honest task success
+  82.6\%); only the switch witness exposed it.
 
-\item \textbf{A witness that acts} (\S\ref{sec:res:witact}). Acting on the
-  switch witness's verdicts, and holding a blamed server until the witness sees
-  it serve trial connections, raised honest task success under forged evidence
-  from 82.2\% to 99.1\%, with one false action in 73 acting runs. Building the
-  hold exposed two defects in the probation path that every earlier recording
-  shares, which we measure and correct (\S\ref{sec:validity}).
+\item \textbf{A witness that acts} (\S\ref{sec:res:witact}). Witness verdicts
+  were wired into quarantine, plus a hold that keeps a blamed server out until
+  the witness itself sees it serve trial connections. Under forged evidence
+  honest task success rose from 82.2\% to 99.1\%, at the price of one false
+  action in 73 acting runs. The hold also turned up two probation-path defects
+  present in every earlier recording (measured and corrected in
+  \S\ref{sec:validity}).
 
-\item \textbf{An explanation} (\S\ref{sec:analysis}): the score floor an
-  adversary of this class can hold, why the honesty term barely registers the
-  lie, and why the tested attacker is not latency-faithful.
+\item \textbf{An explanation} (\S\ref{sec:analysis}). We derive the lowest
+  score that an adversary of this class can be pushed to, and show why the
+  honesty term hardly registers its lie and why the attacker we tested does
+  not keep honest latency.
 
-\item \textbf{What enforcement buys} (\S\ref{sec:res:service},
-  \S\ref{sec:res:flood}). The gate buys containment and the latency tail, not
-  delivery or availability. A per-client meter against a flooding device does
-  improve honest-device latency under a heavy flood, measured over repeated
-  runs with the throttle on and off.
+\item \textbf{Service effect of enforcement} (\S\ref{sec:res:service},
+  \S\ref{sec:res:flood}). The gate improves containment and the latency tail.
+  It does not improve delivery or availability. A per-client meter on a
+  flooding device, on the other hand, does lower honest-device latency under a
+  heavy flood; we measured this over repeated runs with the throttle on and
+  off.
 
 \item \textbf{A defect specific to data-plane enforcement}
-  (\S\ref{sec:disc:feedback}): quarantine tears down in-flight connections and
-  the resulting timeouts are charged to the server that inherited the flow
-  unless attribution is made explicit.
+  (\S\ref{sec:disc:feedback}). Quarantining a server tears down its in-flight
+  connections. Unless attribution is handled explicitly, the resulting
+  timeouts are charged to whichever server inherited the flow.
 
 \item \textbf{A retraction} (\S\ref{sec:disc:retract}) of a
   containment--attribution trade an earlier version of this work claimed.
@@ -221,12 +224,12 @@ forwarding path. Ali \etal~\cite{ali2023ztmec} is the closest prior work,
 combining Zero Trust, a blockchain record and MEC load balancing; we differ in
 enforcing the verdict in the data plane and in evaluating by ablation against a
 control arm rather than against a separate baseline system. Huang
-\etal~\cite{huang2024trustmultitier} score trust for edge task placement using
-a composite of service-derived features --- a score-only design of exactly the
-form our ablation removes the second rail from.
-TREN~\cite{tren2025smartcity} applies SDN and Zero Trust to smart-city edge
-networks. ETSI GS MEC~003~\cite{etsi_mec003} supplies the deployment mapping we
-adopt: controller~$\to$~MEC orchestrator, edge servers~$\to$~MEC hosts.
+\etal~\cite{huang2024trustmultitier} score trust for edge task placement from
+service-derived features alone, a score-only design and the configuration our
+ablation reduces our own system to.
+TREN~\cite{tren2025smartcity} brings SDN and Zero Trust to smart-city edge
+networks. Our deployment mapping (controller~$\to$~MEC orchestrator, edge
+servers~$\to$~MEC hosts) is taken from ETSI GS MEC~003~\cite{etsi_mec003}.
 
 \paragraph*{Edge and SDN security}
 Edge-security surveys list rogue and compromised edge nodes among the central
@@ -248,8 +251,8 @@ statistics and draws a chosen share of load through itself~\cite{burke2023misrep
 with reconnaissance it can do so while evading threshold-based
 detectors~\cite{yu2024stealthy}; and a learned detector can flag such reports
 on a research testbed, without acting on them~\cite{saha2025misreporting}.
-SPHINX checks flow statistics for consistency between the switches along a
-path~\cite{dhawan2015sphinx}. We study the server-side counterpart: the edge
+SPHINX~\cite{dhawan2015sphinx} cross-checks per-flow counters between
+consecutive switches on a path. We study the server-side counterpart: the edge
 server misreports its own load in an application-level self-report, the
 controller cross-checks the claim against what it observes itself, and the
 verdict is enforced in the forwarding path.
@@ -258,48 +261,51 @@ verdict is enforced in the forwarding path.
 A server that answers health checks but serves slowly is a \emph{gray
 failure}~\cite{huang2017gray}; detecting it needs observations from the
 requester's side~\cite{huang2018panorama}, and isolating fail-slow components
-measurably cuts tail latency in production~\cite{lu2023perseus}. Production
-proxies already separate ranking from exclusion: Envoy's least-request balancer
-uses power-of-two-choices while a separate outlier-detection rule ejects hosts,
-on error and success-rate criteria~\cite{envoy_outlier}. Our anomaly gate is an
-exclusion rail of this kind, driven by a controller-side latency and honesty
-check rather than error counts.
+measurably cuts tail latency in production~\cite{lu2023perseus}. Envoy keeps
+ranking and exclusion apart in production: its least-request balancer picks
+hosts by power-of-two-choices, and a separate outlier-detection rule ejects
+them on error and success-rate criteria~\cite{envoy_outlier}. Our anomaly gate
+is an exclusion rail of this kind, driven by a controller-side latency and
+honesty check rather than error counts.
 
 \paragraph*{Load balancing under stale information}
-Our first selector used $\arg\max$ over a composite score and starved the
-fleet; we replaced it with power-of-two-choices~\cite{mitzenmacher2001p2c},
-whose lineage is the balanced-allocations result of Azar
-\etal~\cite{azar1999balanced}. The two places our system \emph{loses} in
-simulation are also literature: herd behaviour from stale load
-information~\cite{mitzenmacher2000old} and the result that stale least-loaded
-performs worse than random~\cite{dahlin2000stale}. Our control loop polls at
-$1$\,s while tasks complete in ${\sim}0.1$\,s, which is that regime. Fairness
-uses the Jain index~\cite{jain1984fairness}, reported over two populations for
-the reason in \S\ref{sec:res:service}. Little's law~\cite{little1961} appears
-as a diagnostic: it is how we established that a live run's reported occupancy
-was fabricated rather than real.
+Our first selector always picked the server with the highest composite score
+($\arg\max$), and this starved most of the fleet. We switched to
+power-of-two-choices~\cite{mitzenmacher2001p2c} (the underlying
+balanced-allocations result is due to Azar \etal~\cite{azar1999balanced}). The
+two places our system \emph{loses} in simulation are also literature: herd
+behaviour from stale load information~\cite{mitzenmacher2000old} and the
+result that stale least-loaded performs worse than
+random~\cite{dahlin2000stale}. Our control loop polls at $1$\,s while tasks
+complete in ${\sim}0.1$\,s, which is that regime. We measure fairness with
+Jain's index~\cite{jain1984fairness} over two populations
+(\S\ref{sec:res:service} explains why). Little's law~\cite{little1961} served
+as a diagnostic: applied to one live run, it showed that the occupancy the run
+reported had been fabricated.
 
 \paragraph*{Primitives}
-Device admission uses PRESENT-80~\cite{bogdanov2007present}, standardised in
-ISO/IEC 29192-2~\cite{iso29192} and checked against the cipher's published test
-vectors. We frame it as lightweight-crypto \emph{architecture} appropriate to
-constrained devices, not as strong security: an 80-bit key is below modern
-margins. The trust record store is a hash-chained log with a Merkle
-root~\cite{merkle1988signature} per block; replication uses
-Raft~\cite{ongaro2014raft}, which is crash-fault and not Byzantine tolerant.
-Weights are tuned online by UCB1~\cite{auer2002ucb1} rather than supervised
-learning, because no labelled data exists at runtime. The circuit-breaker
-pattern~\cite{nygard2018releaseit} is the ancestor of our probation mechanism.
+Devices are admitted with PRESENT-80~\cite{bogdanov2007present} (ISO/IEC
+29192-2~\cite{iso29192}); our implementation reproduces the cipher's published
+test vectors. We present it as a lightweight-crypto \emph{architecture} suited
+to constrained devices and make no claim of strong security, since an 80-bit
+key is below current security margins. Trust records are kept in a
+hash-chained log with one Merkle root~\cite{merkle1988signature} per block.
+Replication uses Raft~\cite{ongaro2014raft}, which tolerates crash faults but
+not Byzantine ones. The weights are tuned online with UCB1~\cite{auer2002ucb1}
+instead of supervised learning, because there is no labelled data at run time.
+Our probation mechanism is derived from the circuit-breaker
+pattern~\cite{nygard2018releaseit}.
 
 \paragraph*{What is ours}
-The load-balancing and consensus results are established theory we reproduce on
-a running system. What we claim as ours is the live measurement of what each rail buys, at the
-shipped threshold and across a threshold sweep (\S\ref{sec:res:ablation},
-\S\ref{sec:res:sweep}), the flood-response result (\S\ref{sec:res:flood}),
-the data-plane enforcement-feedback defect (\S\ref{sec:disc:feedback}), and the
-retraction (\S\ref{sec:disc:retract}). Separating a veto from a weighted score
-is not new in itself; the contribution is the measured size of the score's
-margin and delay against attackers that complete their tasks.
+The load-balancing and consensus results above are established theory, and we
+only reproduce them on a running system. What we claim as ours is the live
+measurement of what each rail buys, at the shipped threshold and across a
+threshold sweep (\S\ref{sec:res:ablation}, \S\ref{sec:res:sweep}), the
+flood-response result (\S\ref{sec:res:flood}), the data-plane
+enforcement-feedback defect (\S\ref{sec:disc:feedback}), and the retraction
+(\S\ref{sec:disc:retract}). Separating a veto from a weighted score is not new.
+Our contribution is to measure how small the score's margin is, and how long
+its delay is, against attackers that complete their tasks.
 
 % ===========================================================================
 \section{Threat Model and Assumptions}
@@ -324,10 +330,11 @@ Two consequences shaped the design. A load-misreporting server that still
 serves never fails a task, so no outcome-derived feature can condemn it; this
 is the adversary of \S\ref{sec:analysis}. Our implementation of it burns CPU in
 the background while claiming to be nearly idle, so it is also slow, which
-matters for how it is caught (\S\ref{sec:analysis:conservative}). And a server \emph{drowning
-under a client's flood} is not lying about its load --- it is telling the truth
-about being overwhelmed --- so the flood detector is keyed on the requesting
-client, never on the edge node the flood lands on.
+matters for how it is caught (\S\ref{sec:analysis:conservative}). A server
+\emph{drowning under a client's flood}, on the other hand, is not lying about
+its load; it is truthfully reporting that it is overwhelmed. For this reason
+the flood detector is keyed on the requesting client and never on the edge
+node that the flood lands on.
 
 Section~\ref{sec:res:liar} adds three liars that serve at honest speed: a
 \emph{consistent} liar, whose busy-time counter is faked to agree with its
@@ -336,7 +343,7 @@ figure; and an \emph{adaptive} liar that reads its peers' claims from the
 controller and undercuts them while staying inside the honesty threshold, the
 server-side analogue of the reconnaissance-tuned switch of~\cite{yu2024stealthy}.
 Section~\ref{sec:res:witness} adds a switch that misreports its own counters
---- hiding every response, or covering for one dropping server --- and a
+(either hiding every response or covering for one dropping server) and a
 client that reports successful tasks as timeouts. Section~\ref{sec:res:attest}
 distinguishes how a server came to misbehave: from a \emph{tampered image},
 code changed on disk before it starts, or from a \emph{run-time compromise} of
@@ -347,9 +354,9 @@ We do not model, and do not defend against: collusion between edge nodes; an
 adaptive adversary that observes its own detection and modulates to stay under
 the thresholds; attacks on the controller or dashboard; data-plane attacks the
 controller never observes; and Byzantine behaviour inside the controller
-cluster. A literal replay attack is structurally impossible in our admission
-protocol --- the nonce is popped on first verification --- so we did not build a
-decorative version of an attack the system already defeats.
+cluster. A literal replay attack cannot work against our admission protocol,
+because the nonce is removed on its first verification, so we did not build a
+token version of an attack the system already defeats.
 
 \subsection{Trusted computing base}
 The SDN controller is fully trusted. This is the standard SDN trust model and
@@ -360,13 +367,12 @@ measures how far replicas can check the controller without trusting it: they
 can recompute every score, but not the evidence it was computed from. The ledger
 provides tamper-evidence (retroactive falsification of trust records is
 detectable and localisable to the block where it happened) and availability
-under replica crashes, within a cluster inside the TCB. It is not a
-permissionless blockchain and does not tolerate Byzantine replicas. A
-hash-chained Merkle log replicated by Raft is, in substance, a signed
-append-only log structured for per-record proofs; we use that description
-rather than defend a label. When attestation is on
-(\S\ref{sec:res:attest}), each server's attester process and its signing key
-are trusted too.
+under replica crashes, within a cluster inside the TCB. We do not claim that
+it is a permissionless blockchain, and it cannot tolerate Byzantine replicas.
+In substance a hash-chained Merkle log under Raft is a signed append-only log
+with per-record proofs, and we call it that instead of arguing over a label.
+With attestation on (\S\ref{sec:res:attest}), each server's attester process
+and signing key join the TCB.
 
 % ===========================================================================
 \section{System Architecture}
@@ -392,23 +398,23 @@ are trusted too.
   \draw[->] (dec) -- (rank); \draw[->] (dec) -- (drop);
   \draw[->, dashed] (score.west) to[out=210, in=150] node[left, font=\scriptsize] {ranks} (rank.west);
 \end{tikzpicture}
-\caption{The two decision rails. The trust score \emph{ranks} eligible servers;
-the anomaly gate \emph{excludes} them, and exclusion is applied before ranking
-rather than as a score penalty. $\bar A$ also enters the score through its
-$-\delta\bar A$ term in every arm. The \armscore{} ablation removes only the
-gate's ability to act: $T<\theta$ \textbf{or} $\bar A\ge g$ becomes $T<\theta$.}
+\caption{The two decision rails. The trust score \emph{ranks} eligible servers
+and the anomaly gate \emph{excludes} servers, before ranking and not as a
+score penalty. $\bar A$ still enters the score via $-\delta\bar A$ in every
+arm. In the \armscore{} ablation the gate loses only its power to act, so
+$T<\theta$ \textbf{or} $\bar A\ge g$ becomes $T<\theta$.}
 \label{fig:rails}
 \end{figure}
 
-The controller is a single OpenFlow~1.3~\cite{mckeown2008openflow}
-application; the trust engine, the authenticator and the ledger are in-process
-libraries. A client never addresses
-a server: it connects to a virtual IP and the controller rewrites destination
-MAC and IP in the data plane, so the routing decision is invisible to the
-client and \emph{revocable} by the controller. One design rule runs through
-every layer and is what makes the ablation cheap: the \emph{request} path
-writes evidence into the trust state and the $1$\,Hz \emph{control} loop reads
-decisions out of it, and the two never share a code path.
+Everything runs in one OpenFlow~1.3~\cite{mckeown2008openflow} controller
+application, with the trust engine, authenticator and ledger linked in as
+libraries. Clients only ever see a virtual IP. The controller rewrites
+destination MAC and IP in the data plane, which hides the routing decision
+from the client and keeps it \emph{revocable} by the controller. Every layer
+follows one design rule, and this rule is what makes the ablation cheap: the
+\emph{request} path writes evidence into the trust state, the $1$\,Hz
+\emph{control} loop reads decisions out of it, and the two never share a code
+path.
 
 \subsection{Rail 1: the trust score}
 Each completed task yields an update carrying task status, measured end-to-end
@@ -446,48 +452,53 @@ comparison; and a \textbf{flood tell} keyed on the requesting client. Firings
 are smoothed into $\Agate \in [0,1]$.
 
 A node is quarantined when $\Tscore < \theta = 0.30$ \emph{or}
-$\Agate \ge g = 0.50$ (Fig.~\ref{fig:rails}). The disjunction is the
-architecture, and the second disjunct is what \S\ref{sec:res:ablation} removes.
+$\Agate \ge g = 0.50$ (Fig.~\ref{fig:rails}). That \emph{or} is the
+architecture; \S\ref{sec:res:ablation} removes its second half.
 
 \subsection{Selection, enforcement, and the exit from quarantine}
-Exclusion is applied \emph{before} ranking. Among eligible nodes the controller
-scores $w_1 \Tscore + w_2(1-\mathrm{cpu}) + w_3(1-\widehat{\ell})$ with
-$w = (0.50, 0.30, 0.20)$ and selects by power-of-two-choices ($d{=}2$,
-$\varepsilon = 0.05$). If every candidate is ineligible the request is denied ---
-deny by default, never fall back to an untrusted node. Between ``full'' and
-``quarantined'' sits a rate-limited band implemented with OpenFlow meters.
+Ranking happens only among nodes that survive exclusion. Each eligible node
+gets $w_1 \Tscore + w_2(1-\mathrm{cpu}) + w_3(1-\widehat{\ell})$ with
+$w = (0.50, 0.30, 0.20)$, and power-of-two-choices ($d{=}2$,
+$\varepsilon = 0.05$) picks among them. With no eligible candidate the request
+is refused outright; there is no fallback to an untrusted node. Between
+``full'' and ``quarantined'' there is also a rate-limited band, which is
+implemented with OpenFlow meters.
 
-Once a rule is installed, matching packets are forwarded entirely in the data
-plane and never return to the controller~\cite{mckeown2008openflow}, so all
-controller-side observation in this paper is derived from $1$\,Hz flow-statistics
-counters and endpoint reports rather than from per-packet inspection.
+After a rule is installed, matching packets are forwarded in the data plane
+and do not reach the controller again~\cite{mckeown2008openflow}. Everything
+the controller observes in this paper therefore comes from $1$\,Hz
+flow-statistics counters and from endpoint reports; we do not inspect
+individual packets.
 
-A decision becomes a flow-mod on a real switch: quarantine installs a
-high-priority drop rule, deletes the node's serving rules by cookie, and
-re-assigns in-flight dispatches. Quarantine naively implemented is an
-\emph{absorbing state}, because isolating a node cuts exactly the traffic that
-produces the outcomes $\bar{R}$ and $\bar{B}$ are built from. We close this with
-\textbf{probation}, the half-open leg of a circuit
-breaker~\cite{nygard2018releaseit}: a node quarantined on \emph{trust alone},
-whose anomaly rail has fallen back below the gate, is offered one trial task
-every $5$\,s. A node the gate has flagged is never probed.
+Each decision is turned into a flow-mod on a real switch. To quarantine a
+node, the controller installs a high-priority drop rule, deletes the node's
+serving rules by cookie and re-assigns its in-flight dispatches. If
+quarantine is implemented naively it becomes an \emph{absorbing state}:
+isolating a node removes exactly the traffic whose outcomes $\bar{R}$ and
+$\bar{B}$ are computed from. We avoid this with \textbf{probation}, which
+plays the role of the half-open state of a circuit
+breaker~\cite{nygard2018releaseit}. A node that was quarantined on
+\emph{trust alone}, and whose anomaly rail has dropped back below the gate, is
+given one trial task every $5$\,s. Nodes that the gate has flagged are never
+given trials.
 
 \subsection{Naming the attack, admission, and audit}
-A classifier turns detector signals into one discrete label per subject. It is
-a pure function over an evidence \emph{window} --- not a single cycle --- because
-two attack pairs are not separable from one cycle's signals: blackhole and
-grayhole raise the same signal and differ in \emph{magnitude}; Sybil and on-off
-raise the same signals and differ in \emph{intermittency}. The live controller
-and the offline scorer call one implementation, so they cannot drift.
+A classifier gives each subject one discrete label from the detector signals.
+It is a pure function of an evidence \emph{window}, never of a single cycle:
+inside one cycle a blackhole and a grayhole raise the same signal and differ
+only in \emph{magnitude}, and Sybil and on-off differ only in
+\emph{intermittency}. One implementation serves both the live controller and
+the offline scorer, so the two cannot disagree.
 
-Devices authenticate by PRESENT-80 challenge--response with single-use nonces.
-Because the key is fleet-wide the cipher authenticates \emph{possession of the
-key}, not the \emph{device}; we close that with a source-IP pin against a
-provisioned roster. A refusal returns HTTP~403 \emph{and} publishes an event,
-so a denial is visible to the recording --- without which a spoof leaves no
-trace and cannot appear in a confusion matrix. Trust updates are batched ten to
-a block into a hash-chained ledger with a Merkle root per block, committed to a
-single in-process ledger or, optionally, to a three-replica Raft cluster
+Admission is a PRESENT-80 challenge--response with single-use nonces. With
+one key for the whole fleet, a correct response shows \emph{possession of the
+key}, not which \emph{device} answered, so each device is also pinned to its
+provisioned source IP. A refusal returns HTTP~403 \emph{and} publishes an
+event. That event is what puts denials into the recording; a spoof would
+otherwise leave no trace and never reach a confusion matrix. Trust updates are
+batched ten to a block into a hash-chained ledger with a Merkle root per
+block, committed to a single in-process ledger or, optionally, to a
+three-replica Raft cluster
 (\S\ref{sec:res:nfr}); the dashboard
 re-derives the chain in the browser rather than displaying the controller's own
 validity flag, because a panel rendering that flag could never contradict it. Optionally, every replica also replays the trust
@@ -501,17 +512,18 @@ measurement together with a fresh controller nonce under the server's
 Ed25519 key. The controller admits a server only while its latest quote
 matches the reference build and is younger than 75\,s; quotes repeat every
 30\,s, and any refusal revokes admission at once. An unadmitted server is
-never selected, not even for a probation trial. Measuring from outside matters:
-code that reports its own hash can report any hash.
+never selected, not even for a probation trial. The measurement is taken
+from outside the agent because code that reports its own hash could report any
+hash it likes.
 
 % ===========================================================================
 \section{What a Score Can Do Against a Load-Misreporting Server}
 \label{sec:analysis}
 % ===========================================================================
 
-This section states what we expected the experiments to find, and why. It
-concerns scores of the form of Eq.~\ref{eq:trust}: a convex combination of
-service-derived features minus a bounded suspicion term.
+This section gives our expectation for the experiments and the argument
+behind it. The argument covers any score shaped like Eq.~\ref{eq:trust}: a
+convex combination of service-derived features minus a bounded suspicion term.
 
 \subsection{A floor under the score}
 Consider a server that misreports its load in the direction that attracts
@@ -534,33 +546,36 @@ $\Tscore$ is non-decreasing in $\bar{H}$ and non-increasing in $\Agate$, so it
 is minimised at $\bar{H}=0$, $\Agate=1$, giving $\alpha + \beta b - \delta$.
 \end{proofsketch}
 
-The bound is elementary; what matters is what it bounds. In a weighted sum, good
-service compensates for dishonesty: the penalty available is capped by $\delta$,
-the weight left over after the features that measure service. Isolating such a
+The bound itself is elementary, but its consequence is important. In a
+weighted sum, good service makes up for dishonesty, because the largest
+available penalty is $\delta$, the weight left over after the features that
+measure service. Isolating such a
 server by score therefore needs $\theta > \alpha + \beta b - \delta$. With our
 weights that is $0.20 + 0.25\,b$: $0.44$ for a server as fast as an honest one
-($b = 0.96$ at 20\,ms), and lower for a slower one. The gate is the opposite kind
-of rule: a veto, which no amount of good service can offset.
+($b = 0.96$ at 20\,ms), and lower for a slower one. The gate is a veto
+instead, and good service does not enter into it.
 
 \subsection{The tested attacker, and why the bound is loose}
 \label{sec:analysis:conservative}
 Three measured facts qualify the proposition.
 
 \emph{The tested attacker is not latency-faithful.} Our load-misreporting
-server burns CPU in the background, so it answers slowly. Computing the floor
-from each run's measured latency for that server gives $0.302$ on average
-(range $0.278$--$0.328$) across the ten runs that let it keep serving, which
-corresponds to a mean service latency near 300\,ms, far above the fleet's. That
+server burns CPU in the background, so it answers slowly. Plugging its
+measured latency into the bound, run by run, puts the floor at $0.302$ on
+average (range $0.278$--$0.328$) over the ten runs where it kept serving. A
+floor that low means a mean service latency near 300\,ms, far above the
+fleet's. That
 slowness is what the gate's latency tell detects, and it is why the 0.44
 figure above, which assumes honest latency, does not apply to this attacker. A
 misreporting server that does \emph{not} slow itself was not tested
 (\S\ref{sec:validity}).
 
-\emph{The honesty term barely registers the lie.} The measured minimum score was
+\emph{The lie barely moves the honesty term.} The measured minimum score was
 $0.399$--$0.409$, about $0.10$ above the bound, because $\bar H$ never approached
 zero: the claimed-versus-observed load gap averaged only $0.084$, so
 $h = 1 - \text{gap}/0.5$ averaged $0.83$ and $\gamma\bar H$ added about $+0.10$
-throughout. The normaliser assumes a gap the adversary never has to open.
+throughout. In other words, the normaliser is sized for a gap that the
+adversary never needs to open.
 
 \emph{The lie did not attract traffic.} The point of misreporting load is to
 draw work, yet after onset the load-misreporting server received $1.98\%$
@@ -571,8 +586,8 @@ zero, so the attacker's fixed claim of $0.10$ ranks \emph{below} the truth,
 and its slowness lowers $T$. The gate then took an attacker the score had
 already starved from $1.98\%$ to $0.45\%$; the on-off attacker, which kept
 $9.53\%$ under the score alone, is where the gate's containment mattered
-($5.04\%$ with it). Whether the gate holds against a liar whose lie works is
-the question of \S\ref{sec:res:liar}.
+($5.04\%$ with it). In \S\ref{sec:res:liar} we test whether the gate still
+holds against a liar whose lie does attract traffic.
 \src{evidence/replicates/summary.txt}
 
 So the proposition says a threshold low enough to be safe for honest servers
@@ -589,8 +604,8 @@ threshold would have to go in practice, or what that would cost honest servers.
 One core switch and eight edge switches, all Open vSwitch speaking
 OpenFlow~1.3 under Mininet~\cite{lantz2010mininet}, carrying eight edge servers
 and forty IoT client processes on a four-core host. Servers perform \emph{real
-bounded work} --- hash loops sized by a configured budget --- rather than
-sleeping, which is what makes the telemetry measured rather than injected. Each
+bounded work} (hash loops sized by a configured budget) instead of sleeping,
+so the telemetry is measured and not injected. Each
 device reports every $2.0$\,s with a $15$\,ms task budget and a $4.0$\,s client
 timeout: ${\sim}20$ requests/s from honest devices plus the flooding device
 (three workers paced at $0.25$\,s; twelve at $0.1$\,s in the heavy-flood arms of
@@ -634,8 +649,8 @@ All three run the same topology, the same forty devices, the same six attacks
 on the same schedule, launched by the same code, with trust computed by the
 same estimators. \armbase{} is the no-enforcement control. \armscore{} is the
 ablation that matters: it is the \emph{shipping controller} with one boolean
-changed, and its configuration differs from \armfull{}'s in exactly two keys
---- the enforcement switch and the recording path --- which a test pins.
+changed. Its configuration differs from that of \armfull{} in exactly two
+keys, the enforcement switch and the recording path, and a test checks this.
 
 One subtlety decided the implementation. Setting the gate threshold to infinity
 would have disabled the gate but \emph{also} removed the $\Agate$ term from
@@ -646,9 +661,8 @@ switch: $\Agate$ still enters the score in both arms, and only its ability to
 weight optimizer~\cite{auer2002ucb1}, which chooses among five EdgeScore weight
 presets; it never changes the trust score, the thresholds or eligibility, so it
 moves ranking among eligible servers equally in every arm. Rows the \armbase{}
-arm cannot produce are reported as
-\emph{not measured}, never as zero --- an absent mechanism is not a mechanism
-that scored zero.
+arm cannot produce are reported as \emph{not measured} and never as zero,
+since a mechanism that is absent did not score zero.
 
 \subsection{Replication and statistical treatment}
 \textbf{The unit of replication is the run.} Five runs per arm, each
@@ -659,8 +673,8 @@ ablation's recordings, before any sweep run existed. Per-task or per-route obser
 are not independent replicates and are never pooled across runs.
 
 Continuous metrics are reported as mean with a two-sided $95\%$ Student-$t$
-interval over runs. Yes/no outcomes --- \emph{was this attacker isolated at
-all}, \emph{did its score ever cross $\theta$} --- are reported as $k/n$ with a
+interval over runs. Yes/no outcomes, such as \emph{was this attacker isolated
+at all} or \emph{did its score ever cross $\theta$}, are reported as $k/n$ with a
 Wilson interval~\cite{wilson1927}, never as a mean of 0/1s with a
 $t$-interval, which is wrong at this $n$. Times are reported only over the runs
 where the event happened, with $k/n$ alongside, because a run where it never
@@ -724,19 +738,21 @@ vSwitch itself cannot be made to lie without patching it. Five arms: no
 liar, two dropping servers, a hiding switch, two badmouthing clients, and a
 dropper covered by a colluding switch. The witness experiment ran twice,
 before and after fixes its first batch motivated, each against its own
-registered prediction. The third crosses attestation (off, on) with how a
-dropping server came to drop: no attacker; a \emph{tampered image}, the
-released agent with one line appended, launched from its own directory; or
-the \emph{genuine image} told to drop at run time. The tampered and run-time
-servers behave identically and differ only in what is on disk. Five arms,
-five runs each, against one registered prediction. The fourth commits the
+registered prediction. The third experiment combines attestation (off or
+on) with the way a dropping server came to drop. Either there is no attacker,
+or the server runs a \emph{tampered image} (the released agent with one line
+appended, launched from its own directory), or it runs the \emph{genuine
+image} and is told to drop at run time. The tampered server and the run-time
+server behave in the same way; only what is stored on disk differs. This
+gives five arms with five runs each, scored against one registered
+prediction. The fourth commits the
 ledger to a three-replica Raft cluster and makes the controller dishonest: a
 test-only switch, which refuses to start without an environment variable,
 forges one server's trust records from 60\,s, either by inflating its score
-or by rewriting its outcomes as fast successes before the formula runs. Four
-arms, five runs each: replicas that do not verify, replicas that verify an
-honest controller, and verifying replicas against each forgery; in the second
-forgery the server really drops every task. The fifth lets the witness's
+or by rewriting its outcomes as fast successes before the formula runs. It
+has four arms of five runs: non-verifying replicas, verifying replicas behind
+an honest controller, and verifying replicas facing each of the two forgeries.
+Under the second forgery the server does drop every task. The fifth lets the witness's
 verdicts act (\S\ref{sec:res:witact}) against that evidence forgery, against
 two badmouthing clients, and against the two dropping servers, each acting arm
 beside an observe-only twin, and adds a \emph{hold} variant. It ran in four
@@ -749,15 +765,15 @@ Two results in \S\ref{sec:res:sim} come from a seeded discrete-event
 simulation driving the \emph{real} selector, trust calculator and both shipped
 detectors: a comparison against four routing baselines over $600$ runs, and a
 selector-scalability sweep to $N = 64$ that the four-core host cannot run live.
-These are labelled as simulation wherever they appear and no live claim rests
-on them.
+Both are marked as simulation where they appear, and none of the live claims
+uses them.
 
 % ===========================================================================
 \section{Results}
 \label{sec:results}
 % ===========================================================================
 
-All live figures come from fifteen runs archived under \texttt{data/runs/},
+Fifteen archived runs (\texttt{data/runs/}) supply the live figures, all
 scored by one aggregator whose output ships with this draft.
 \src{evidence/replicates/summary.txt}
 
@@ -806,13 +822,12 @@ $\theta = 0.30$. Wilson $95\%$ interval for 5/5 is $[57\%, 100\%]$ and for
 \end{minipage}
 \end{table}
 
-Table~\ref{tab:ablation} divides the four server attacks into two groups along
-the line \S\ref{sec:analysis} predicts.
+The four server attacks fall into the two groups \S\ref{sec:analysis}
+predicts (Table~\ref{tab:ablation}).
 
-The two attackers that \textbf{fail tasks} --- the blackhole and the grayhole ---
-drive $\bar{R}$ down, and their scores cross $\theta$ in every one of fifteen
-runs. The score rail isolates them unaided: in \armscore{}, both are
-quarantined 5/5.
+Blackhole and grayhole \textbf{fail tasks}; $\bar{R}$ drops, and their scores
+were under $\theta$ in all fifteen runs. No gate is needed for them: in
+\armscore{}, both were quarantined in 5 of 5 runs.
 
 The two attackers that \textbf{never fail a task}, the load-misreporting server
 and the on-off attacker, are a different matter. At $\theta = 0.30$ their scores
@@ -857,20 +872,21 @@ in that case would overstate it.
 \end{table}
 
 Table~\ref{tab:rails} shows the same split from the enforcement side. The
-load-misreporting server and the on-off attacker are quarantined at a trust score of $0.71$ --- $2.4
-\times$ the isolation threshold --- by a rail that is not part of the score.
-The blackhole is isolated by the score in four of five runs, with the gate
-merely concurring in the fifth. The grayhole sits between: both rails qualify
-in three runs, the gate alone in two, which is the case where the gate is
-simply faster.
+load-misreporting server and the on-off attacker are quarantined at a trust
+score of $0.71$, which is $2.4$ times the isolation threshold, and the rail
+that quarantines them is not part of the score. The score isolates the
+blackhole in four of five runs, and in the fifth the gate merely agrees. The
+grayhole is in between. Both rails qualify in three runs and only the gate in
+two; in those two runs the gate was simply faster.
 
-We flag one measurement trap here because it changed a number in this table.
-Attributing the rail from ``was $\Agate \ge g$ at that instant'' is wrong in
-the \armscore{} arm, where $\Agate$ still rises but cannot act: every grayhole
-quarantine there carries $\Agate \approx 1.0$ next to $\Tscore < \theta$, and a
-naive reading credits a gate that was switched off. Attribution therefore
-consults the arm's enforcement setting, and reports ``both'' rather than
-``gate'' when both conditions hold.
+One measurement detail changed a number in this table, so we describe it
+here. Suppose the rail is attributed only by checking whether $\Agate \ge g$
+held at that instant. In the \armscore{} arm this gives the wrong answer,
+because $\Agate$ still rises there but cannot act. Every grayhole quarantine
+in that arm shows $\Agate \approx 1.0$ together with $\Tscore < \theta$, and
+the naive check gives the credit to a gate that was switched off. Our
+attribution therefore also looks at the arm's enforcement setting, and when
+both conditions hold it reports ``both'' instead of ``gate''.
 
 \subsection{Containment latency}
 \label{sec:res:contain}
@@ -892,8 +908,9 @@ srv8 & on-off    & \textbf{never}    & \textbf{10.4} (9.8--37.5)\\
 \end{tabular}
 \end{table}
 
-Where both arms contain an attacker they contain it at the same speed. The
-gate is also the fastest single detector in the set: it reaches the
+For the attackers that both arms contain, the two arms take about the same
+time to do it. The gate is also the fastest single detector we have. It
+reaches the
 load-misreporting server in a median $7.6$\,s, faster than the score reaches
 either task-failing attacker, because a latency tell needs three consecutive
 polls whereas a timeout rate needs enough dispatches to accumulate.
@@ -976,26 +993,28 @@ buys.
 server and 207\,s for the on-off attacker, against 7.6\,s and 10.4\,s for the
 gate: $3.4\times$ and $20\times$ slower.
 
-\emph{The band is narrow.} While they keep serving, the two attackers' scores
-bottom out at about $0.40$--$0.41$, so a threshold must sit above that to fire.
-Honest servers fell to $0.417$ and $0.420$ in two of the $\theta = 0.40$ runs
-and to $0.421$ in one both-rails run, each time from a single 4\,s timeout
-charged to them; under $\lambda = 0.85$ one such timeout takes a steady honest
-server to about $0.42$. Those three timeouts came from a defect in the
+\emph{The usable band is narrow.} As long as the two attackers keep serving,
+their scores bottom out at about $0.40$--$0.41$, and the threshold has to be
+above that for the score to fire. In two $\theta = 0.40$ runs honest servers
+reached $0.417$ and $0.420$, and in one both-rails run $0.421$. Each dip
+followed a single 4\,s timeout charged to that server; with $\lambda = 0.85$
+one such timeout drags a steady honest server down to about $0.42$. Those three timeouts came from a defect in the
 probation path (\S\ref{sec:validity}), but a real timeout does the same. The
 usable gap between the attackers' floor and where one timeout puts an honest
 server is a few hundredths at best. $\theta = 0.45$ held in its five runs, but
 a run with an honest dip like those would have quarantined an honest server.
 
-\emph{The ceiling is close.} Every server starts at $\Tscore = 0.5$, so no
-threshold can go much higher, and at $\theta = 0.50$ an honest server was
-quarantined in one run and an attacker before its attack began in another.
+\emph{There is little room above.} All servers start at $\Tscore = 0.5$, so
+the threshold cannot be raised much further. At $\theta = 0.50$, one run
+quarantined an honest server, and another quarantined an attacker before its
+attack had started.
 
-The gate, by contrast, isolated both attackers in every run while their trust
-was about $0.71$: its decision does not depend on where the threshold sits. That
-is the measured difference between a score-based and a criteria-based trust
-algorithm in this setting: a margin of a few hundredths and a delay of tens to
-hundreds of seconds, against a wide margin and a delay of seconds.
+The gate isolated both attackers in every run at a trust of about $0.71$, so
+its decision does not depend on where the threshold is set. In this setting,
+then, we can state the measured difference between a score-based and a
+criteria-based trust algorithm. The score works only within a margin of a few
+hundredths and takes tens to hundreds of seconds. The gate has a wide margin
+and takes seconds.
 
 \subsection{A liar whose lie works}
 \label{sec:res:liar}
@@ -1005,8 +1024,9 @@ against a fair $12.5\%$, over the four batches.
 \begin{table}[t]
 \caption{Liars that serve at honest speed, at $0.40$ occupancy unless marked
   (5 runs per row). Share of routing decisions after onset with 95\% interval;
-  fair share $12.5\%$. ``Raw'' ranks on the instantaneous load claim,
-  ``verified'' on the busy-time duty the honesty check validates.}
+  fair share $12.5\%$. Under ``raw'' routing the router ranks servers by the
+  instantaneous load claim; under ``verified'' routing it ranks them by the
+  busy-time duty that the honesty check validates.}
 \label{tab:liar}
 \centering\footnotesize
 \setlength{\tabcolsep}{2pt}
@@ -1039,39 +1059,40 @@ on every task, and power-of-two-choices decides each comparison on score, so
 it loses comparisons it would otherwise tie. The adaptive liar, which undercuts
 its peers only as far as the honesty threshold allows, fared no better.
 
-\emph{The split claim pays, and nothing catches it.} A liar that reports a
-load of zero but a truthful busy-time counter gave the honesty check nothing
-to find, because the check compares the counter, not the claim, with the
-controller's own completion count, while the router ranked on the claim. It
-received $16.5\%$ of the traffic, $+4.00$ [$+3.47$, $+4.52$] points above its
-fair share, a third more work than an honest server, and was never
-quarantined. It cost honest service nothing measurable (honest-device mean
-latency $397.5$ against $396.4$\,ms in the control), so nothing an operator
-watches would show it. \emph{Ranking on the verified figure closes it}: with
-the router reading the same busy-time duty the honesty check validates, the
-split claim's excess fell to $+0.01$ [$-0.28$, $+0.30$] points, with honest
-latency unchanged ($396.2$ against $396.4$\,ms).
+\emph{The split claim pays, and neither rail catches it.} This liar reported
+a load of zero but kept its busy-time counter truthful. The honesty check
+holds the counter, not the claim, against the controller's own completion
+count, and found nothing; the router meanwhile ranked on the claim. The liar
+took $16.5\%$ of the traffic, $+4.00$ [$+3.47$, $+4.52$] points over fair
+share (a third more work than an honest server), and was not quarantined in
+any run. Honest service did not suffer measurably (honest-device mean latency
+$397.5$ against $396.4$\,ms in the control), so none of the metrics an
+operator watches would have revealed it. \emph{Ranking on the verified figure
+removes the gain.} When the router used the same busy-time duty that the
+honesty check validates, the split claim's excess dropped to $+0.01$
+[$-0.28$, $+0.30$] points, and honest latency did not change ($396.2$ against
+$396.4$\,ms).
 
-\emph{The experiment found its own detector's defect.} In the first batch
-every arm, the control included, quarantined $3.0$--$4.4$ honest servers per
-run, all through the honesty check. The controller's completion rate divided
-the completions in its window by the time up to the \emph{last} completion,
-not up to now, so a server that finished a burst and then went quiet read as
-roughly three times its real rate. Rebuilt at each of the $119$ firings, the
+\emph{A defect in the honesty check.} In the first batch, every arm (the
+control included) quarantined $3.0$--$4.4$ honest servers per run, all of
+them through the honesty check. The controller's completion rate counted the
+window only up to the \emph{last} completion, not up to now. A server that
+had finished a burst and then sat idle therefore looked about three times
+busier than it was. Rebuilt at each of the $119$ firings, the
 expected duty was $0.81$ as computed and $0.30$ with the span ending now; the
 server had been quiet a median of $2.0$\,s. A second, smaller defect let the
 check judge a partial window during the synchronized start of all forty
-clients. With both fixed, honest false quarantines fell from $3.4$ to $1.4$ to
-$0.2$ per run. Both defects are latent at the shipped load, where even a
-tripled expected duty stays under the threshold; no ablation or sweep run
-recorded an honesty firing on an honest server, so the results above do not
-depend on them. Every split-claim quarantine in the first batch was this
-defect, not detection.
+clients. Honest false quarantines went from $3.4$ per run to $1.4$ and then
+$0.2$ as the two defects were fixed. At the shipped load neither defect
+bites: a tripled expected duty is still under the threshold, and no ablation
+or sweep run had an honesty firing on an honest server, so the results above
+stand. Every split-claim quarantine in the first batch was the defect at
+work, not detection.
 
-\emph{At the shipped load the fix costs nothing measurable.} With honest
-servers about $1\%$ occupied, verified ranking gave a consistent liar more
-traffic than raw ranking did ($13.58$ against $10.14\%$, disjoint intervals)
-but not measurably more than its fair share ($+1.08$ [$-0.53$, $+2.69$]
+\emph{At the shipped load the fix costs nothing we could measure.} There,
+honest servers sit near $1\%$ occupancy. A consistent liar drew more traffic
+under verified ranking than under raw ($13.58$ against $10.14\%$, disjoint
+intervals), but not measurably more than its fair share ($+1.08$ [$-0.53$, $+2.69$]
 points), and no honest server was quarantined. Under raw ranking its claim of
 zero only ties an honest server's truthful zero and loses the tie on its
 honesty deficit; under verified ranking it undercuts an honest duty of about
@@ -1081,9 +1102,9 @@ is now the controller's default.
 
 \subsection{Honest slowness is not mistaken for lying}
 \label{sec:res:hw}
-A gate that isolates a server for answering slowly risks isolating an honest
-slow one: older hardware, or a box throttling in the heat. At the shipped load
-it does not. With half the fleet at half a core, no honest server was
+Any gate that isolates slow answers might also isolate a server that is
+honestly slow, such as older hardware or a box throttling in the heat. At the
+shipped load it does not. With half the fleet at half a core, no honest server was
 quarantined in any run, with the latency baseline taken over the fleet or over
 each hardware class (0 in 5/5 runs each), nor with an honest server throttled
 to 25\% (0/5). The slow load-misreporting server was still contained in every
@@ -1165,9 +1186,10 @@ refused in every run, each refusal naming the one file that differs from the
 reference, and is handed nothing; honest devices see no timeouts at all,
 against 24.6 per run without it, with disjoint intervals. A server whose
 genuine code is compromised at run time passes all 42 of its quotes after the
-compromise, and behaviour catches it as fast as the tampered one. Neither
-mechanism replaces the other: attestation stops what is wrong before it runs,
-behaviour stops what goes wrong while it runs.
+compromise, and behaviour catches it as fast as the tampered one. So neither
+mechanism can replace the other. Attestation stops a server whose code is
+wrong before it starts, and the behavioural checks stop a server that goes
+wrong while it is running.
 
 \begin{table}[t]
 \caption{The same dropping server, run three ways (5 runs each). Connections:
@@ -1193,8 +1215,8 @@ Honest success, \% & 99.52 [99.36, 99.69] & \textbf{99.98} [99.95, 100] & 99.48 
 The cost is small. With no attacker, all eight servers were admitted about
 4\,s after the controller started (4.1 [3.9, 4.2]\,s), when clients begin
 sending anyway; 0 to 3 connections per run were denied before then and none
-after. Verifying a quote takes 0.2\,ms, and no genuine server was refused or
-lost admission in any of the 15 attestation-on runs. Honest mean latency rose
+after. Quote verification costs 0.2\,ms. Across the 15 attestation-on runs,
+no genuine server was ever refused or lost its admission. Honest mean latency rose
 by 2.1\,ms (90.6 [88.8, 92.3] against 88.5 [87.2, 89.7]\,ms); the intervals
 overlap, but only just, so a small cost is not ruled out. Staggered admission
 has one side effect: in one run of fifteen the first server admitted, alone
@@ -1203,13 +1225,15 @@ just above the threshold. \src{evidence/attest/}
 
 \subsection{Replicas that check the controller's arithmetic}
 \label{sec:res:ledger}
-The controller is trusted, but its ledger need not take its word. Every trust
-record carries the evidence its score was computed from and the weights are
-fixed, so a replica holding the same trust configuration can replay the
-formula and check each record's score before and after; records that fail are
-kept out of the block and reported back. The replay advances on every
-record's evidence, so one forged score costs at most two records, and the
-replicas agree because they apply the same log in the same order. A batch the
+Although the controller is trusted, its ledger does not have to accept the
+controller's scores unchecked. Each trust record includes the evidence that
+its score was computed from, and the weights are fixed. A replica with the
+same trust configuration can therefore replay the formula and check the score
+in each record, both before and after the update. Records that fail the check
+are left out of the block and reported back to the controller. Since the
+replay state advances on each record's evidence, a single forged score spoils
+at most two records. All replicas apply the same log in the same order, which
+keeps them in agreement. A batch the
 replicas refuse whole is now dropped from the controller's queue; before, it
 would have been retried forever and blocked every later batch.
 
@@ -1242,19 +1266,19 @@ and none of the other 22\,869 was. Verification added 0.2\,ms to a 9.5\,ms
 commit, and a rejection reached the controller in a median 0.22\,s. It did
 not stop the controller: routing kept using the inflated score, and the
 favoured server's share of traffic rose from 13\% to 24\%, the
-power-of-two-choices ceiling for one server. The ledger proves the lie; it
-does not prevent it.
+power-of-two-choices ceiling for one server. The ledger therefore holds proof
+of the forgery, but it does not prevent it.
 
 A controller that forges evidence instead, rewriting a dropping server's
 failures as fast successes, writes records whose arithmetic is honest, and the
-replicas rejected none of them. The same forgery blinded the controller's own
-detectors, which read the same outcomes: the dropping server was never
-quarantined, kept a trust score near 0.84, drew 24\% of all traffic, and
-honest-device task success fell to 82.6\%. Only the switch witness, which
+replicas rejected none of them. Because the controller's own detectors read
+the same forged outcomes, this forgery blinded them as well. The dropping
+server was never quarantined, its trust score stayed near 0.84, it drew 24\%
+of all traffic, and honest-device task success dropped to 82.6\%. Only the switch witness, which
 reads the clients' reports and the switches' counters directly, saw it: it
 blamed that server in every run, a median 11.1\,s after it began dropping,
-and blamed no honest party in any of the 20 runs. Because the witness only
-observes, the loss continued; \S\ref{sec:res:witact} lets it act.
+and blamed no honest party in any of the 20 runs. In these runs the witness
+only observed, so the loss went on. In \S\ref{sec:res:witact} we let it act.
 \src{evidence/ledger/}
 
 \subsection{When the witness acts}
@@ -1268,9 +1292,10 @@ still works when those records are forged. Each acting arm has an observe-only
 twin, and every batch ran against a prediction registered first.
 
 \begin{table}[t]
-\caption{The witness acting and holding (5 runs per row). Quarantined: share of
-  the dropper's time after its onset; connections: handed to it after its
-  onset. Two values: blackhole / grayhole. Mean [95\% CI].}
+\caption{Results when the witness acts and when it holds (5 runs per row).
+  \emph{Quarantined} is the share of the dropper's time after onset that it
+  spent quarantined; \emph{connections} counts those handed to it after onset.
+  Where two values are given they are blackhole / grayhole. Mean [95\% CI].}
 \label{tab:witact}
 \centering\scriptsize
 \setlength{\tabcolsep}{2.5pt}
@@ -1288,8 +1313,8 @@ grayhole & holds & 96 / 78 & 40 / 60 & 98.91 [98.81, 99.00]\\
 None & holds & --- & --- & 99.99 [99.97, 100]\\
 \bottomrule
 \multicolumn{5}{@{}p{0.96\columnwidth}@{}}{\raggedright\scriptsize
-$^{\ast}$From the first acting batch; the other rows are the final hold batch,
-on the corrected trial path.}
+$^{\ast}$Taken from the first acting batch. All other rows come from the final
+hold batch, which ran on the corrected trial path.}
 \end{tabular}
 \end{table}
 
@@ -1297,12 +1322,13 @@ Against the controller of \S\ref{sec:res:ledger} that forges a dropping
 server's evidence, acting restores what the controller's own detectors lost
 (Table~\ref{tab:witact}). The dropper, never quarantined while the witness only
 observed, was quarantined in every run a median 11.0\,s after its onset, and
-honest task success rose from 82.2\% to 97.7\%. The rest of the loss is a
-cycle: the verdict lapses once the dropper's failed connections age out of the
-witness's 60\,s window, the gate releases it, its forged trust draws traffic
-back, and the witness needs about ten fresh failures to blame it again.
+honest task success rose from 82.2\% to 97.7\%. The remaining loss comes from
+a cycle. Once the dropper's failed connections are older than the witness's
+60\,s window, the verdict lapses and the gate releases the server. Its forged
+trust then draws traffic back, and the witness needs about ten new failures
+before it blames the server again.
 
-A \emph{hold} closes the cycle. A server the witness blames stays quarantined
+The \emph{hold} breaks this cycle. A server the witness blames stays quarantined
 until the witness itself sees it serve three trial connections in a row,
 offered one every 10\,s. The trial ignores trust and $\Agate$, which a forging
 controller holds high and the gate holds at its ceiling, and the witness judges
@@ -1324,8 +1350,9 @@ honest servers from about 259 to about 10 per run, and the share of the time
 honest servers spent below trust 0.45 from 19.7\% to 0.6\%. It did not hold
 the lowest honest trust above 0.45, as we had predicted: under $\lambda = 0.85$
 one charged 4\,s timeout takes a steady honest server to about 0.42, and the
-ten or so reports charged before the witness has seen enough already do it. A
-minimum measures the first charged report, not how long an attack goes on.
+ten or so reports charged before the witness has seen enough already do it.
+The minimum trust reflects the first charged report and says nothing about how
+long the attack lasts.
 
 The first two hold batches exposed two defects in the trial path, which also
 affected probation in every earlier recording (\S\ref{sec:validity}); the hold
@@ -1395,33 +1422,35 @@ service improvement over the score rail alone.
 
 \textbf{What does the gate buy?} Containment. The share of traffic reaching
 attacker nodes falls from $17.37\%$ to $11.63\%$ and mean attacker isolation
-time rises from $41\%$ to $67\%$, both with disjoint intervals --- because two
-of the four attackers are never isolated at all without it. The tail follows:
-$p95$ latency falls from $176$\,ms to $137$\,ms, also disjoint. A faithful liar
-degrades the service it accepts without ever failing a task, so removing it
-from the rotation shows up in the tail rather than in the delivery ratio.
+time rises from $41\%$ to $67\%$, both with disjoint intervals, because
+without the gate two of the four attackers are never isolated at all. The
+tail improves as a result: $p95$ latency falls from $176$\,ms to $137$\,ms,
+again with disjoint intervals. An attacker that misreports its load but
+completes its tasks slows down the service it accepts without ever failing a
+task. Removing it from the rotation therefore shows up in the tail and not in
+the delivery ratio.
 
-Two corrections to our own earlier reporting belong here. First, we previously
-reported a mean-latency \emph{cost} for enforcement from a single run pair;
-across replicates the three arms' mean-latency intervals all overlap and we
-withdraw the claim. Second, we previously reported a throughput cost; those
-intervals overlap too.
+We also need to correct two statements from our earlier reporting. We had
+reported a mean-latency \emph{cost} of enforcement based on a single pair of
+runs. Across replicates, the mean-latency intervals of the three arms all
+overlap, so we withdraw that claim. We had also reported a throughput cost,
+and those intervals overlap as well.
 
 \paragraph*{Fairness needs two populations}
-Jain's index over the \emph{whole} roster barely separates the arms
-($0.605$/$0.681$/$0.622$) and read alone would say the load balancer made no
-difference. Both extremes are uneven for opposite reasons: the control arm
-because the flooding device is statically bound to one server that nothing can
-move it off, the acting arms because they deliberately starve attackers.
-\emph{Starving an attacker is correct behaviour and must not be scored as
-unfairness.} Over the four honest servers, where the metric means what it is
-for, the arms separate hard. We report both populations plus the attacker
+Over the \emph{whole} roster Jain's index is $0.605$/$0.681$/$0.622$, close
+enough that, read alone, it says the load balancer changed nothing. The arms
+are uneven for different reasons. In the control arm, the flooding device is
+statically bound to one server and nothing can move it off. In the acting
+arms, the attackers are starved on purpose. \emph{Starving an attacker is
+correct behaviour and must not be scored as unfairness.} Over the four honest
+servers, which is the population the metric is meant for, the arms separate
+clearly. We report both populations plus the attacker
 share, and recommend the same for any trust-aware balancer evaluation.
 
 \subsection{Data-plane response to a flooding client}
 \label{sec:res:flood}
 
-Detecting a flood is not the same as stopping it. When the flood tell fires,
+Detecting a flood does not by itself stop it. When the flood tell fires,
 the controller installs a rule on every switch that matches only that client's
 \emph{new} connections to the virtual IP, above the rule that punts new
 connections to the controller and below the per-connection rules of
@@ -1483,16 +1512,17 @@ arms name $8/8$ attacks in the right \emph{family}; the control arm manages
 $4/8$, because two of its attackers are never contained and two never register
 on the rail that would name them.
 
-Exact labels run $7.00$ in \armscore{} and $6.80$ [$6.24$, $7.36$] in
-\armfull{}; the intervals overlap. The recurring miss is the blackhole labelled
-\emph{grayhole} --- the right family, one step too mild --- because once it is
-quarantined at ${\sim}10$\,s it receives almost no traffic and the timeout-rate
-tell never accumulates a measured rate.
+The mean number of exact labels is $7.00$ in \armscore{} and $6.80$ [$6.24$,
+$7.36$] in \armfull{}, and the intervals overlap. The most common error is
+that the blackhole is labelled \emph{grayhole}, which is the right family but
+one step too mild. This happens because the blackhole is quarantined at
+${\sim}10$\,s and then receives almost no traffic, so the timeout-rate tell
+never collects enough outcomes to measure a rate.
 
-The zero false-positive rate on forty honest subjects across fifteen runs is
-the number we would most want a reviewer to check, because it is what an
-over-eager detector buys its recall with. ``No attack'' is scored as a real
-class precisely so it cannot be hidden.
+Of all our numbers, the zero false-positive rate on forty honest subjects
+across fifteen runs is the one we would most like a reviewer to check, since
+an over-eager detector pays for its recall with exactly these errors. We score
+``no attack'' as a class of its own so that such errors cannot be hidden.
 
 \subsection{Non-functional requirements}
 \label{sec:res:nfr}
@@ -1527,35 +1557,38 @@ $1.0$\,s. Commit time was 14\,ms mean and 20\,ms $p95$ (max 144\,ms), and
 routing decisions stayed at 0.77\,ms $p95$.
 \src{evidence/raft/failover\_report.json, events\_raft.jsonl}
 Replicas keep their term, vote and
-log on disk, so a restarted replica rejoins with its log. All ablation, sweep and
-flood runs in this paper used the in-process ledger; the replicated one is
-crash-fault tolerant, not Byzantine.
+log on disk, so a restarted replica rejoins with its log. Note that all the
+ablation, sweep and flood runs in this paper used the in-process ledger. The
+replicated ledger tolerates crash faults but not Byzantine faults.
 
 \subsection{Simulation: baselines and scale}
 \label{sec:res:sim}
-Two questions need more repetitions or more nodes than a live testbed provides.
-Both drive the \emph{real} selector, trust calculator and detectors inside a
-seeded simulation; neither is a live claim.
+Two of our questions need more repetitions or more nodes than the live
+testbed can provide, so we study them in a seeded simulation. The simulation
+runs the \emph{real} selector, trust calculator and detectors, and we make no
+live claim from either result.
 
 \paragraph*{Against four routing baselines}
 Five strategies $\times$ four scenarios $\times$ thirty seeds $= 600$ runs,
 paired on seed with common random numbers, tested with the Wilcoxon
 signed-rank test~\cite{wilcoxon1945} and Holm--Bonferroni
-correction~\cite{holm1979} within scenario. Fourteen of sixteen comparisons
-favour the full system, all at $p_{\mathrm{adj}} = 7.45\times10^{-9}$ with
-rank-biserial $r = +1.00$. Under attack, SLO violations fall $15.1$--$29.8\%$
-against a \emph{no-trust ablation} that is the same selector with only the
-trust term removed, and $61.8$--$68.8\%$ against least-connections.
+correction~\cite{holm1979} within scenario. The full system comes out ahead
+in fourteen of the sixteen comparisons, each at
+$p_{\mathrm{adj}} = 7.45\times10^{-9}$ with rank-biserial $r = +1.00$. Under
+attack it has $15.1$--$29.8\%$ fewer SLO violations than a \emph{no-trust
+ablation} (the same selector with only the trust term removed), and
+$61.8$--$68.8\%$ fewer than least-connections.
 \src{evidence/stats\_slo.txt}
 
-We attach a caveat to those $p$-values that we think should be standard. All
-thirty seeds won in every favouring comparison, so $7.45\times10^{-9}$ is the
-\emph{smallest value the test can return} at this $n$; it reflects a
-deterministic ordering, not a large sample. The effect sizes and medians carry
-the result, not the $p$-value.
+A caveat on these $p$-values, one we would like to see reported routinely: in
+each comparison the full system wins, it won on all thirty seeds, so
+$7.45\times10^{-9}$ is simply the \emph{smallest value the test can return} at
+this $n$. It reflects a deterministic ordering, not the weight of a large
+sample. Read the effect sizes and medians, not the $p$-value.
 
-The two losses are honest and instructive: in the \emph{no-attack} scenario the
-system is $10.7\%$ worse than round-robin and $4.8\%$ worse than random. The
+The system loses the other two comparisons, both in the \emph{no-attack}
+scenario, where it is $10.7\%$ worse than round-robin and $4.8\%$ worse than
+random. The
 cause is not the trust term but the staleness of the load signal every
 load-reactive strategy reads~\cite{mitzenmacher2000old,dahlin2000stale}: a poll
 sweep shows the load-blind strategies flat and every load-reading strategy
@@ -1566,21 +1599,22 @@ the board at a $0.01$\,s poll.
 Sweeping $N = 4 \ldots 64$ at $60\%$ offered load, power-of-two-choices scales
 linearly ($48 \to 762$ task/s, delivery $99.7$--$99.8\%$) while $\arg\max$
 saturates at ${\sim}85$ task/s with delivery collapsing to $10.5\%$. Two
-qualifications keep this honest: $\arg\max$ fails \emph{differently} at the two
-ends of load --- starving 13 of 16 nodes at $10\%$ load, and at $60\%$ ending up
-balanced \emph{and} broken as queues push load off the favoured nodes --- and
-p2c is \textbf{not} a per-decision CPU win, since both strategies cost
+qualifications apply. First, $\arg\max$ fails \emph{differently} at the two
+ends of load. At $10\%$ load it starves 13 of 16 nodes, and at $60\%$ it ends
+up balanced \emph{and} broken, because queues push load off the favoured
+nodes. Second, p2c is \textbf{not} a per-decision CPU win, since both strategies cost
 $3$--$30\,\mu$s across the sweep because the selector ranks every eligible node
 either way to produce the decision's explanation. We claim the p2c win in
 fairness, delivery and delay, never in CPU. \src{evidence/scalability.csv}
 
 \paragraph*{The capacity cliff}
-Isolating a node removes its capacity. At $N = 4$ with two attackers, isolating
-half the fleet leaves the honest half near saturation and the queueing wipes
-out the SLO gain --- the system \emph{loses} its headline metric while still
-delivering $32\times$ fewer outright failures. By $N = 6$ the cliff is gone.
-\textbf{The defence needs enough spare capacity to absorb what it isolates},
-which is a deployment constraint with a measured shape.
+An isolated node takes its capacity with it. With $N = 4$ and two attackers,
+half the fleet is isolated, the honest half runs near saturation, and
+queueing erases the SLO gain: the system \emph{loses} on its headline metric
+despite $32\times$ fewer outright failures. At $N = 6$ the cliff has
+disappeared. \textbf{Spare capacity to absorb what the defence isolates} is
+therefore a deployment requirement, and here we measured where it starts to
+matter.
 \src{evidence/capacity\_cliff/}
 
 % ===========================================================================
@@ -1590,27 +1624,26 @@ which is a deployment constraint with a measured shape.
 
 \subsection{Enforcement corrupts its own input signal}
 \label{sec:disc:feedback}
-Data-plane enforcement has a consequence a simulated quarantine does not:
-installing a drop rule \emph{tears down the in-flight TCP connections} to that
-node. The client waits out its own timeout on a dead socket while the
-controller's dispatch record has already moved to the survivor that inherited
-the flow. The resulting timeout is charged to a node that was never asked to do
-the work.
+A simulated quarantine misses one effect of the real thing: the drop rule
+\emph{tears down the in-flight TCP connections} to the node. The client sits
+out its timeout on a dead socket, but by then the controller's dispatch record
+points at the server that inherited the flow, and that server is charged for
+work it was never given.
 
-Uncorrected this closes a positive feedback loop --- false attribution lowers an
-honest node's score, which quarantines it, which re-dispatches onto fewer
-nodes, which produces real timeouts, which feed the drop tell. The correction
-carries \textbf{no tuned threshold}: an inherited dispatch is stamped as such
-at re-assignment, and the report path skips trust attribution for it while
-\emph{still publishing} the event, so availability and delivery ratio keep
-counting the client's real loss and the abstention is re-derivable offline. A
+Left alone, this feeds on itself. A false charge lowers an honest node's
+score, quarantine follows, the remaining nodes absorb its dispatches and start
+timing out for real, and those timeouts feed the drop tell. The fix has
+\textbf{no tuned threshold}. A re-assigned dispatch is stamped as inherited
+and the report path skips trust attribution for it. The event is \emph{still
+published}, so availability and delivery ratio continue to count the client's
+real loss, and the abstention can be re-derived offline. A
 proposal to instead excuse a re-steered outcome that arrived with ``too little
 budget remaining'' was tested against the recordings and would have excused
 zero of twenty-six cases: the median re-steered flow still had $2.86$ of its
 $4.0$\,s remaining. It was a wrong-node problem, not a partial-budget problem.
 
-Across the five \armfull{} runs the rule fires on $123$ of $32{,}107$ reports,
-$0.38\%$ (range $0.28$--$0.48\%$). \src{data/runs/treat/} That is a small number
+In the five \armfull{} runs the rule fired on $123$ of $32{,}107$ reports
+($0.38\%$; range $0.28$--$0.48\%$). \src{data/runs/treat/} That is a small number
 that decides whether honest nodes are quarantined, and no honest server was
 quarantined in any of the fifteen runs. The general lesson we would carry to
 any system enforcing a verdict in the data path: \emph{the enforcement action
@@ -1636,53 +1669,52 @@ what it did, so defence quality and label precision trade against each other.
 The claim rested on three runs that differed in many things at once.
 
 Replication does not support it. Over the ten acting runs, containment (mean
-attacker time isolated) spans $40.0\%$ to $69.3\%$ --- a $29$-point range --- while
+attacker time isolated) spans $40.0\%$ to $69.3\%$, a $29$-point range, while
 exact labels are $7/8$ in nine runs and $6/8$ in one. The Spearman correlation
-is $\rho = -0.52$ with $p = 0.12$ at $n = 10$. A trade predicts $\rho < 0$, and
-the point estimate has that sign, but at this $n$ nothing short of a clearly
-negative $\rho$ with $p < 0.05$ would support it. More tellingly, the
-\emph{direction} of the near-constant label accuracy across a large containment
-range is what one would expect if the effect were small or absent.
+is $\rho = -0.52$ with $p = 0.12$ at $n = 10$. The sign is the one a trade
+predicts ($\rho < 0$), but with ten runs only a clearly negative $\rho$ at
+$p < 0.05$ would count as support. Beyond that, label accuracy stays almost
+constant across a large range of containment, and the \emph{direction} of this
+pattern
+is what we would expect if the effect were small or absent.
 \textbf{We withdraw the claim.} \src{evidence/replicates/summary.txt}
 
-We report this at length for two reasons. It was one of two headline findings
-in the earlier draft, and a reader comparing versions deserves to know which
-way the evidence moved. And the failure mode is worth naming: three runs that
-differ in containment \emph{and} in run length \emph{and} in code version
-support almost any story one looks for.
+The retraction gets this much space because the claim was one of two
+headline findings in the earlier draft, and anyone comparing versions should
+see which way the evidence moved. It is also a cautionary case: three runs
+that differ in containment \emph{and} in run length \emph{and} in code version
+can be made to support almost any story.
 
-What survives is narrower and still true: the specific mechanism is real ---
-once the blackhole is quarantined its timeout-rate tell stops accumulating, and
-that is why it is labelled grayhole --- but the effect does not show up as a
-measurable trade at this scale.
+What remains is the mechanism. A quarantined blackhole stops accumulating its
+timeout-rate tell, which is why it ends up labelled grayhole; at this scale
+that never adds up to a measurable trade.
 
 \subsection{Route on what you verify}
 \label{sec:disc:verify}
-The split claim is not a quirk of our weights. It exists whenever a scheduler
-ranks servers on one self-reported figure and verifies a different one: the
-attacker lies in the figure that is used and tells the truth in the figure
-that is checked. In the switch-side attacks of
-Burke~\etal~\cite{burke2023misreporting} and Yu~\etal~\cite{yu2024stealthy} the
-misreported statistic is the only one the balancer sees, so detection must
-model its distribution~\cite{saha2025misreporting}. A server's self-report is
-different: the controller holds an independent account of the same work, its
-own count of completed tasks, and the defence is to route on the quantity that
-account can confirm. We found the gap only because a liar was built to use it;
-a design review of the two code paths would not have flagged it, since each
-was correct on its own.
+Nothing about the split claim is specific to our weights. Any scheduler that
+ranks on one self-reported figure and verifies another invites it, with the
+attacker lying in the ranked figure and staying truthful in the checked one.
+In the switch-side attacks of Burke~\etal~\cite{burke2023misreporting} and
+Yu~\etal~\cite{yu2024stealthy} the balancer sees only the misreported
+statistic, and detection has to model its
+distribution~\cite{saha2025misreporting}. Server self-reports differ here: the
+controller has its own count of completed tasks for the same work, and the
+remedy is to route on what that count can confirm. We only noticed the gap
+because a liar was built to use it. Reviewing the two code paths would not
+have flagged it; each was correct in isolation.
 
-The ledger experiment (\S\ref{sec:res:ledger}) carries the same lesson up to
-the controller. Replicas can verify what a record lets them recompute, the
-arithmetic, and nothing else; evidence can only be checked against an
-independent account of the same events. Forged evidence also showed what is
-at stake: the controller's own detectors read the evidence it forged, so the
-only check left standing was the one that did not depend on it.
+At the controller, the ledger experiment (\S\ref{sec:res:ledger}) points the
+same way. A replica verifies what it can recompute from a record (the
+arithmetic) and nothing more; evidence needs a second, independent account of
+the same events. With the evidence forged, the controller's detectors were
+reading the forgery, and the one check left working was the one that never
+read it.
 
 \subsection{What an ablation buys that a baseline does not}
 \label{sec:disc:ablation}
 A comparison against an external baseline answers ``is our system better than
 theirs?'' An ablation answers ``which of our parts is doing the work?'', and
-only the second question has an actionable answer. Here the ablation and the
+only the answer to the second question tells the designer what to keep. Here the ablation and the
 sweep together produced three findings a baseline comparison would have
 missed: at the shipped threshold the gate is the only mechanism that contains
 half the server attacks; it contributes nothing measurable to the delivery and
@@ -1697,12 +1729,12 @@ touching the trust engine. We would recommend that separation to anyone
 building a system of this shape, for the evaluation it makes possible as much
 as for the design.
 
-One implementation detail carried the validity of the whole comparison, and it
-is the kind of thing that is easy to get silently wrong. Disabling the gate by
-raising its threshold to infinity would also have removed $\Agate$ from
-Eq.~\ref{eq:trust}, changing the score itself and making the arms measure
-different quantities. Separating \emph{computing} $\Agate$ from \emph{acting}
-on it is what keeps the ablation an ablation.
+The validity of the whole comparison depended on one implementation detail
+that is easy to get wrong without noticing. Disabling the gate by raising its
+threshold to infinity would also have removed $\Agate$ from Eq.~\ref{eq:trust}.
+That would have changed the score itself, and the arms would have measured
+different quantities. Keeping the \emph{computation} of $\Agate$ separate from
+\emph{acting} on it is what makes the comparison a true ablation.
 
 % ===========================================================================
 \section{Threats to Validity}
@@ -1715,9 +1747,9 @@ distributional claims; we report intervals and decline significance tests
 between arms on service metrics. Runs were executed in rotating arm order on
 one otherwise-idle host, which controls for monotone drift but not for a
 change that coincides with one arm's slots. The three arms share a codebase,
-so a defect in the shared path would move all three together --- the ablation
-is protected against confounds \emph{between} arms, not against a common-mode
-error.
+so a defect in the shared path would move all three together. The ablation
+is protected against confounds \emph{between} arms but not against a
+common-mode error.
 
 \paragraph*{The probation path}
 Two such common-mode defects were found by the hold experiment
@@ -1759,12 +1791,13 @@ literature should treat the metric as redefined, not transferred.
 
 \paragraph*{External}
 An emulated network~\cite{lantz2010mininet} on a four-core host, not a field
-deployment. Scalability beyond eight servers is simulation driving the real
-selector and supports a claim about the \emph{selection rule}, not a capacity
-figure for real machines. The Raft measurements are three OS processes over
-loopback TCP with real process kills: the code, sockets and process boundaries
-are real; only hardware separation is not. One workload shape, Poisson-like at
-a fraction of farm capacity; bursty and heavy-tailed workloads are untested.
+deployment. Past eight servers our scalability numbers come from simulation
+driving the real selector; they speak to the \emph{selection rule} and are not
+capacity figures for real machines. For Raft we ran three OS processes over
+loopback TCP and killed them for real, so code, sockets and process boundaries
+are all real and only separate hardware is missing. Only one workload shape
+was used (Poisson-like, at a fraction of farm capacity); bursty and
+heavy-tailed load remain untested.
 
 \paragraph*{Conclusion}
 The simulation $p$-values are the smallest the test can return at $n = 30$ and
@@ -1784,14 +1817,13 @@ occupancy does not fit the four-core host. Their attacker model is
 \textbf{adaptive only within one rule}: the adaptive liar tracks its peers' claims
 and the honesty threshold, whereas security evaluations are
 expected to include adaptive attackers~\cite{carlini2019evaluating,tramer2020adaptive}
-that search the defence. An adversary that
-observes its own detection and modulates --- keeping the claimed-versus-observed
-gap just under the honesty normaliser, or timing an on-off period against the
-EMA window --- would evade the tells we implement. Our claim is bounded to the
-seven behaviours in \S\ref{sec:threat}. Notably,
-\S\ref{sec:analysis:conservative} shows the honesty term already barely
-registers a \emph{non}-adaptive liar, so the margin an adaptive one would need
-is small.
+that search the defence. An adversary that observes its own detection and
+adjusts its behaviour would evade the tells we implement, for example by
+keeping the claimed-versus-observed gap just under the honesty normaliser or
+by timing an on-off period against the EMA window. Our claim is limited to the
+seven behaviours in \S\ref{sec:threat}. As \S\ref{sec:analysis:conservative}
+shows, the honesty term already barely registers a \emph{non}-adaptive liar,
+so an adaptive one would need only a small margin.
 
 % ===========================================================================
 \section{Limitations and Future Work}
@@ -1804,25 +1836,28 @@ is small.
   verified-claim default a liar's only lever is its busy-time counter, which
   the honesty check bounds; how much traffic an attacker that tunes that
   counter against the threshold can win, across occupancies, is not measured.
-\item \textbf{Five runs per arm}, one host, one topology size, one workload
-  shape. The false-quarantine rate at each threshold is not measured directly.
-\item \textbf{No adaptive adversary.} A server that watches its own anomaly
-  level and stays just under the gate is the most valuable next attacker.
-\item \textbf{The controller is a trusted single point}, in tension with the
-  doctrine the system implements, and the replicated ledger tolerates crashes,
-  not malicious replicas. Replicas that re-verify the trust arithmetic catch a
-  forged score after the fact, but not forged evidence, and they do not stop
-  the controller routing on what it forged.
-\item \textbf{Hand-set weights.} The online bandit explores a fixed set of
-  weight presets; whether learned weights beat hand-tuned ones is unanswered.
-\item \textbf{PRESENT-80 with a fleet-wide key is an architecture
-  demonstration}, not a security claim; per-device keys are implemented but
-  were not used in these runs.
-\item \textbf{The drop tell judges on as few as four outcomes.} In a synthetic
+\item \textbf{Small sample.} Each arm has five runs, on one host with one
+  topology size and one workload shape, and we never measured the
+  false-quarantine rate at each threshold directly.
+\item \textbf{No adaptive adversary.} The attacker we most want to build next
+  watches its own anomaly level and keeps just under the gate.
+\item \textbf{A trusted, single controller.} That sits uneasily with the
+  doctrine the system implements. The replicated ledger survives crashes but
+  not malicious replicas. Replicas re-verifying the trust arithmetic catch a
+  forged score only after the fact, miss forged evidence entirely, and cannot
+  stop the controller from routing on its own forgery.
+\item \textbf{Hand-set weights.} The online bandit only chooses among fixed
+  weight presets. Whether learned weights would beat hand-tuned ones is
+  untested.
+\item \textbf{PRESENT-80 with a fleet-wide key} demonstrates the architecture
+  and makes no security claim. Per-device keys exist in the code but were off
+  in these runs.
+\item \textbf{Few outcomes behind the drop tell.} It can fire on as few as
+  four. In a synthetic
   four-server replay with an injected $8\%$ timeout rate it quarantined an
   honest server in 5 of 20 seeds under verified ranking and 1 of 20 under raw
   ranking (not significant, $p \approx 0.18$); no live run showed it.
-\item \textbf{The switch witness judges one window.} Acting on its verdicts,
+\item \textbf{One window for the switch witness.} Acting on its verdicts,
   it took one false action in 73 runs: a burst of failures caused by a
   host-wide stall, which a rule requiring persistence across windows would
   have discounted. Holding a blamed server costs trials, each a lost task,
@@ -1905,43 +1940,43 @@ re-scored}, a discipline this project learned by losing one.
 % ===========================================================================
 \section{Conclusion}
 % ===========================================================================
-Zero Trust requires continuous verification and grants no standing trust.
-Applied to the servers of an edge network, it raises a concrete question: can a
-weighted trust score do the verifying on its own? Against attackers that fail
-tasks, yes: the score isolated them as fast as an independent gate. Against
-attackers that complete every task while misreporting their load, only barely.
-At the shipped threshold the score never isolated them, in any of fifteen runs.
-Raising the threshold made it fire, but only in a band a few hundredths wide
-above their floor of about 0.40, close to where one charged timeout puts an
-honest server and just below the 0.5 every server starts at, and three to twenty times more
-slowly than the gate, which isolated them in every run at trust scores near
-0.71.
+Zero Trust grants no standing trust and expects verification throughout. For
+edge servers the obvious question is whether a weighted trust score can carry
+that verification alone. For attackers that fail tasks it can; the score
+isolated them as quickly as the independent gate. For attackers that misreport
+load while completing every task, the answer is: barely. In fifteen runs at
+the shipped threshold the score never isolated them. A higher threshold did
+make it fire, though only inside a band a few hundredths wide over their floor
+of about 0.40 (close to where a single charged timeout leaves an honest
+server, and just under the 0.5 every server starts at), and three to twenty
+times slower than the gate, whose isolations in every run came at trust scores
+near 0.71.
 
-The attacker that tested this was slow, and its lie did not attract traffic.
-Liars that serve at honest speed changed the picture. A lie that is internally
-consistent does not pay against this design: the honesty term and
-power-of-two-choices together cost it more than its claim wins. A lie split
-between the figure the router ranks on and the figure the honesty check
-verifies does pay, by a third more traffic than an honest server, and neither
-rail sees it; ranking on the verified figure closes it. Building that liar also
-exposed a defect in the honesty check that only load reveals.
+That attacker was slow, and its lie drew no traffic. With liars serving at
+honest speed the picture moved. Consistent lies do not pay here: the honesty
+term and power-of-two-choices take back more than the claim earns. The split
+lie, false in the figure the router ranks on and true in the one the honesty
+check verifies, pays a third more traffic than an honest server gets, and
+neither rail notices; routing on the verified figure removes the gain.
+Building it also surfaced a defect in the honesty check that shows only under
+load.
 
-Four further checks bound the claims. Honest slowness, emulated as mixed
-hardware and thermal throttling, is not mistaken for lying at this load; the
-one false quarantine came through a signal without persistence, not through
-the latency tell. The switches' own counters give a third account of every
-task that, joined with the clients' reports, names whether a server, a switch
-or a client is lying, without blaming an honest party in 25 runs. And
-attestation and behaviour cover each other's blind spot: a tampered server is
-refused before it serves anything, while a compromise of genuine code at run
-time passes attestation and is caught only by behaviour. Finally, ledger
-replicas that replay the trust arithmetic reject every forged score that
-reaches them, but not forged evidence, which blinded the controller's own
-detectors and was exposed only by the switches. Acting on the switches'
-verdicts, and holding a blamed server until they see it serve, brought honest
-task success under that forgery from 82\% back to 99\%.
+Four more experiments mark the limits of these claims. At this load, honest
+slowness (emulated mixed hardware, thermal throttling) was not taken for
+lying, and the single false quarantine came through a signal lacking
+persistence, not the latency tell. Switch counters give a third account of
+each task; matched against client reports they separate a lying server from a
+lying switch or client, with no honest party blamed in 25 runs. Attestation
+and behaviour cover each other's blind spot: a tampered server is refused
+before it serves anything, while a run-time compromise of genuine code passes
+attestation and only behaviour catches it. Last, ledger replicas replaying the
+trust arithmetic caught every forged score that reached them. Forged evidence
+got through, blinded the controller's own detectors, and only the switches
+exposed it. Acting on the switches' verdicts, and holding a blamed server
+until they see it serve, brought honest task success under that forgery from
+82\% back to 99\%.
 
-We report equally what enforcement did not buy. The gate improved containment
+We also report what enforcement did not achieve. The gate improved containment
 and the latency tail but not delivery, throughput or honest availability, and a
 containment-versus-attribution trade we previously claimed did not survive
 replication. A second data-plane response, a per-client meter on a flooding
