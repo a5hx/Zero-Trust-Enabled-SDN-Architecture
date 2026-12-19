@@ -34,13 +34,44 @@ from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
 from simulation.fabric import LEAFSPINE, Fabric, topology_settings
 
 MODES = ('static', 'ecmp', 'load', 'trust', 'full')
+# The modes that ACT on switch trust. In the others (the trust-blind experiment
+# baselines) the per-hop witness still runs and switch trust and bands are
+# still computed and published, so detection can be timed in every arm, but
+# nothing acts on them: no spine is excluded from path choice, no connection is
+# moved off it, base forwarding is not re-pointed, and a task lost on a blamed
+# spine is still charged to its server -- what a trust-blind fabric would do.
+TRUST_MODES = ('trust', 'full')
+
+LOAD_WEIGHTS = ('weight_load', 'weight_balance')
+TRUST_WEIGHTS = ('weight_trust', 'weight_drop', 'weight_delivery')
+WEIGHTS = LOAD_WEIGHTS + TRUST_WEIGHTS + ('weight_latency',)
 
 DEFAULTS: Dict[str, Any] = {
     'enabled': False,
     'mode': 'full',
-    'weight_load': 0.5,
-    'weight_trust': 0.4,
-    'weight_latency': 0.1,
+    # PathScore weights (controller/path_selector.py). Normalised by their sum,
+    # so a score is always in [0, 1]. Three families:
+    #   load    weight_load (link utilisation), weight_balance (live
+    #           connections per spine)
+    #   trust   weight_trust (switch trust, per-hop witness), weight_drop
+    #           (probe packet loss on the path), weight_delivery (share of
+    #           tasks over the spine delivered successfully)
+    #   latency weight_latency (probe RTT of the path)
+    # Distance, cost and hop count are not terms: on a leaf-spine fabric every
+    # inter-leaf path is leaf-spine-leaf (3 hops) over identical links, so they
+    # never differ between candidates (and any real distance shows as latency).
+    'weight_load': 0.25,
+    'weight_balance': 0.10,
+    'weight_trust': 0.25,
+    'weight_drop': 0.15,
+    'weight_delivery': 0.15,
+    'weight_latency': 0.10,
+    'delivery_window_s': 30.0,    # task outcomes counted for the delivery ratio
+    'delivery_prior': 5.0,        # pseudo-successes: no evidence = fully trusted
+    'unanswered_after_s': 5.0,    # a connection with no client result by then
+                                  # counts as NOT delivered (a dropped SYN never
+                                  # produces a report; see simulation/iot_client.py)
+    'drop_min_probes': 3,         # fewer probes on a path: no drop evidence yet
     'd_choices': 2,
     'epsilon': 0.05,
     'util_threshold': 0.8,
@@ -62,6 +93,7 @@ DEFAULTS: Dict[str, Any] = {
     'switch_trust_decay': 0.7,
     'probation_fraction': 0.05,
     'release_windows': 3,
+    'ledger_records': True,       # commit switch-trust changes to the ledger (Phase 10)
 }
 
 BAND_FULL, BAND_SUSPECT, BAND_QUARANTINED, BAND_PROBATION = (
@@ -77,20 +109,28 @@ def te_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"te.mode must be one of {MODES}, got {s['mode']!r}")
     if s['enabled'] and topology_settings(cfg)['kind'] != LEAFSPINE:
         raise ValueError('te.enabled needs topology.kind: leafspine')
-    for k in ('weight_load', 'weight_trust', 'weight_latency', 'epsilon', 'util_threshold',
+    for k in WEIGHTS + ('epsilon', 'util_threshold', 'delivery_window_s', 'delivery_prior',
+              'unanswered_after_s',
               'expected_conn_kbps', 'initial_switch_trust', 'move_cooldown_s',
               'probe_interval_s', 'probe_timeout_s', 'switch_isolation_threshold', 'switch_suspect_threshold',
               'witness_loss_ratio', 'switch_trust_decay', 'probation_fraction',
               'quarantine_hold_s'):
         s[k] = float(s[k])
     for k in ('d_choices', 'rebalance_persist', 'witness_windows', 'witness_min_packets',
-              'release_windows', 'witness_max_polls'):
+              'release_windows', 'witness_max_polls', 'drop_min_probes'):
         s[k] = int(s[k])
+    s['trust_acts'] = s['mode'] in TRUST_MODES
+    if any(s[k] < 0 for k in WEIGHTS):
+        raise ValueError('te weights must be >= 0')
+    # A mode keeps only its own family of terms (static and ecmp use none).
     if s['mode'] == 'load':
-        s['weight_trust'] = 0.0
+        for k in TRUST_WEIGHTS:
+            s[k] = 0.0
     elif s['mode'] == 'trust':
-        s['weight_load'] = 0.0
-        s['weight_latency'] = 0.0
+        for k in LOAD_WEIGHTS + ('weight_latency',):
+            s[k] = 0.0
+    if s['mode'] in ('load', 'trust', 'full') and sum(s[k] for k in WEIGHTS) <= 0:
+        raise ValueError(f"te.mode {s['mode']} needs at least one weight above 0")
     return s
 
 
@@ -140,6 +180,10 @@ class Conn:
     moves: int = 0
     rate_bps: float = 0.0
     prior_spines: List[str] = field(default_factory=list)
+    # The (t, False) outcome recorded when it went unanswered; taken back if a
+    # client result arrives after all.
+    unanswered: Optional[Tuple[float, bool]] = None
+    unanswered_on: Optional[str] = None      # the spine it was recorded against
 
     @property
     def key(self) -> Tuple[str, int]:
@@ -243,6 +287,49 @@ class TEState:
                 ema = rtt_ms if prev is None else 0.7 * prev[0] + 0.3 * rtt_ms
                 self.probe_rtt[k] = (ema, self._clock())
 
+    def path_probe_loss(self, spine: str, a: str, b: str) -> Optional[float]:
+        """Packet drop on one path: the share of the last probes through
+        `spine` between leaves a and b that never came back. None until
+        drop_min_probes have been sent (no evidence is not a clean path)."""
+        with self._lock:
+            h = self.probe_hist.get(self._pkey(spine, a, b))
+            if not h or len(h) < self.settings.get('drop_min_probes', 3):
+                return None
+            return 1.0 - sum(h) / len(h)
+
+    def delivery(self, spine: str) -> Tuple[float, int]:
+        """Packets (tasks) delivered successfully over `spine`: the share of
+        connections over it in the last delivery_window_s whose client got a
+        result, smoothed with delivery_prior pseudo-successes so a spine with
+        no traffic yet reads 1.0. Returns (ratio, connections counted)."""
+        t = self._clock()
+        w, m = self.settings['delivery_window_s'], self.settings['delivery_prior']
+        with self._lock:
+            outs = [ok for ts, ok in self.outcomes[spine] if t - ts <= w]
+        return (sum(outs) + m) / (len(outs) + m), len(outs)
+
+    def live_conns(self, spine: str) -> int:
+        with self._lock:
+            return sum(1 for c in self.conns.values() if c.spine == spine)
+
+    def mark_unanswered(self) -> int:
+        """Connections older than unanswered_after_s with no client result
+        count once as NOT delivered on their spine. A client whose SYN is
+        dropped never learns its source port and sends no report at all, so
+        without this a blackholed spine would show a perfect delivery ratio."""
+        t = self._clock()
+        after = self.settings['unanswered_after_s']
+        n = 0
+        with self._lock:
+            for c in self.conns.values():
+                if c.unanswered is None and t - c.opened >= after:
+                    c.unanswered = (t, False)
+                    c.unanswered_on = c.spine
+                    (self.outcomes_local if c.spine is None
+                     else self.outcomes[c.spine]).append(c.unanswered)
+                    n += 1
+        return n
+
     def probe_loss(self, spine: str) -> Optional[float]:
         with self._lock:
             hs = [ok for k, h in self.probe_hist.items() if k[0] == spine for ok in h]
@@ -277,10 +364,17 @@ class TEState:
             conn = self.conns.pop((client_ip, client_port), None)
             if conn is None:
                 return None
-            if conn.spine is None:
-                self.outcomes_local.append((t, ok))
-            else:
-                self.outcomes[conn.spine].append((t, ok))
+            if conn.unanswered is not None:
+                # A late result after all: take back the provisional failure,
+                # from the spine it was recorded on (the conn may have moved).
+                old = (self.outcomes_local if conn.unanswered_on is None
+                       else self.outcomes[conn.unanswered_on])
+                try:
+                    old.remove(conn.unanswered)
+                except ValueError:
+                    pass
+            dq = self.outcomes_local if conn.spine is None else self.outcomes[conn.spine]
+            dq.append((t, ok))
             return conn
 
     def drop(self, client_ip: str, client_port: int) -> Optional[Conn]:
@@ -472,7 +566,10 @@ class TEState:
 
     def path_blamed(self, conn: Conn) -> bool:
         """Did this connection ride a spine that is now blamed? Used so a
-        task lost to a bad spine is not charged to its (honest) server."""
+        task lost to a bad spine is not charged to its (honest) server.
+        Never, in a trust-blind mode (see TRUST_MODES)."""
+        if not self.settings.get('trust_acts', True):
+            return False
         return any(self.spine_blamed(s) for s in [conn.spine] + conn.prior_spines)
 
     def outcome_gap(self, spine: str, window_s: float = 30.0, min_tasks: int = 10) -> Optional[float]:

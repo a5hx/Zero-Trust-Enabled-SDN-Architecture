@@ -262,3 +262,48 @@ def test_task_lost_on_a_blamed_spine_is_not_charged_to_the_server(app):
     app.te.open(iot_ip(1), 52002, 'srv3', 's0')
     app.handle_client_report(iot_ip(1), 52002, 'iot1', 'timeout', 2000.0)
     assert app.state.record_task_outcome.call_count == 1
+
+
+@pytest.fixture()
+def blind_app(tmp_path, monkeypatch):
+    cfg = yaml.safe_load(Path('config/params_leafspine_smoke.yaml').read_text())
+    cfg['controller']['dashboard'] = {'enabled': False}
+    cfg['te']['mode'] = 'ecmp'
+    p = tmp_path / 'p.yaml'
+    p.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setenv('ZTSDN_CONFIG', str(p))
+    from controller.trust_balancer import TrustBalancerApp
+    a = TrustBalancerApp()
+    a._datapaths = {sw.dpid: _dp(sw.dpid) for sw in a.fabric.switches}
+    for sp in a.te.spines.values():
+        sp.connected = True
+    for dp in a._datapaths.values():
+        a.forwarding.on_switch_connect(dp)
+    seen = []
+    a.bus = mock.Mock(publish=lambda t, **f: seen.append((t, f)))
+    a.seen = seen
+    return a
+
+
+def test_trust_blind_mode_detects_but_does_not_act(blind_app):
+    """ecmp (a baseline arm): the witness still names the spine, so detection
+    time is measurable, but no connection moves, forwarding is not re-pointed,
+    and losses on it are charged to the server as a trust-blind fabric would."""
+    from simulation.addressing import iot_ip
+    app = blind_app
+    for p in range(3):
+        app.te.open(iot_ip(1), 50000 + p, 'srv3', 's5')
+    c = Counters(app.fabric)
+    c.feed(app.hop_witness)
+    app._te_witness_step()
+    for _ in range(app.te_cfg['witness_windows']):
+        c.window('s5', drop=0.5)
+        c.feed(app.hop_witness)
+        app._te_witness_step()
+    (q,) = [f for t, f in app.seen if t == 'switch_quarantine']
+    assert q['spine'] == 's5' and q['acted'] is False and q['moved'] == 0
+    assert len(app.te.conns_on('s5')) == 3
+    assert 's5' not in app.forwarding.spines_avoided
+    assert app.te.spines['s5'].band == BAND_QUARANTINED          # recorded, not used
+    assert not any(t == 'path_reroute' for t, _ in app.seen)
+    assert app.te.path_blamed(app.te.conns_on('s5')[0]) is False

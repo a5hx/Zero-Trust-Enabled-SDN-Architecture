@@ -34,9 +34,16 @@ topology:
 te:
   enabled: true
   mode: full
-  weight_load: 0.5         # PathScore = a(1 - util) + b T_switch + c(1 - lat_norm)
-  weight_trust: 0.4
-  weight_latency: 0.1
+  # PathScore = weighted mean of: 1 - link utilisation (load), 1 - connection
+  # share (load balancing), switch trust, 1 - probe packet drop, task delivery
+  # ratio, 1 - normalised latency. Distance, cost and hop count are equal on
+  # every leaf-spine path, so they are not terms (controller/path_selector.py).
+  weight_load: 0.25
+  weight_balance: 0.10
+  weight_trust: 0.25
+  weight_drop: 0.15
+  weight_delivery: 0.15
+  weight_latency: 0.10
   epsilon: 0.05            # exploration, so an unused spine still gets measured
   util_threshold: 0.8      # a link above this for rebalance_persist polls is rebalanced
   rebalance: true

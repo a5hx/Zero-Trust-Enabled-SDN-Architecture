@@ -3,26 +3,51 @@
 Server first (EdgeScore, unchanged), then the path: for a client and server on
 different leaves, choose one spine. Same leaf: no spine, nothing to choose.
 
-    PathScore(spine) = a * (1 - util) + b * T_switch + c * (1 - lat_norm)
+    PathScore(spine) = ( w_load     * (1 - util)
+                       + w_balance  * (1 - conns / max_conns)
+                       + w_trust    * T_switch
+                       + w_drop     * (1 - drop)
+                       + w_delivery * delivery
+                       + w_latency  * (1 - lat_norm) ) / (sum of the weights)
 
-  util      the higher utilisation of the two links the connection would use
-            (client leaf -> spine, spine -> server leaf), measured per direction
-            against the configured capacity, plus the herd guard's pending load
-  T_switch  the spine's trust (per-hop witness, te_state)
-  lat_norm  the path's probe RTT over the slowest eligible path (0 when no probe
-            has been measured yet, so latency never decides on no evidence)
+  util       LOAD: the higher utilisation of the two links the connection
+             would use (client leaf -> spine, spine -> server leaf), measured
+             per direction against the configured capacity, plus the herd
+             guard's pending load
+  conns      LOAD BALANCING: live connections on the spine, over the most on
+             any candidate spine. At light load link utilisation reads ~0 on
+             every path; this still spreads connections evenly.
+  T_switch   TRUST: the spine's trust (per-hop witness, te_state)
+  drop       PACKET DROP: share of the controller's probes on THIS path (the
+             leaf pair through this spine) that never came back; 0 until
+             drop_min_probes have been sent
+  delivery   PACKETS DELIVERED: share of tasks over the spine in the last
+             delivery_window_s that the client got a result for, connections
+             that never answered counted as failures, smoothed toward 1.0 with
+             delivery_prior pseudo-successes (no traffic = no penalty)
+  lat_norm   LATENCY: the path's probe RTT over the slowest candidate path
+             (0 when no probe has been measured yet, so latency never decides
+             on no evidence)
+
+Distance, cost and hop count are deliberately absent: every inter-leaf path
+is leaf -> spine -> leaf (3 hops) over identical links, so they are equal for
+every candidate and cannot change a choice (te_state.DEFAULTS).
 
 Modes (te.mode) double as experiment arms:
 
   static  always the default spine (s0) while it is up -- step 1's behaviour
   ecmp    hash of the connection 5-tuple over the spines whose links are up;
           blind to load and trust, as a typical data-centre fabric is
-  load    a > 0, b = 0      trust  a = 0, b > 0      full  all three terms
+  load    the load family only: utilisation + load balancing
+  trust   the trust family only: switch trust + packet drop + delivery
+  full    every term
 
 load/trust/full pick by power-of-two-choices plus epsilon-exploration -- the
 same anti-starvation scheme as server selection (controller/edge_selector.py,
-docs/LOAD_BALANCING_STARVATION.md). Quarantined spines are never eligible;
-spines on probation get a `probation_fraction` share of decisions as trials.
+docs/LOAD_BALANCING_STARVATION.md). In trust and full, quarantined spines
+are never eligible and spines on probation get a `probation_fraction` share of
+decisions as trials; static, ecmp and load ignore switch trust bands entirely
+(te_state.TRUST_MODES), so they are true trust-blind baselines.
 """
 
 from __future__ import annotations
@@ -58,15 +83,37 @@ class PathSelector:
         """Spines whose switch is connected and both links of this path are up."""
         return [sp for sp in self.te.spines if self.te.path_up(sp, cl, sl)]
 
-    def score(self, spine: str, cl: str, sl: str, max_lat: Optional[float]) -> Dict[str, float]:
+    def context(self, spines: List[str], cl: str, sl: str) -> Dict[str, Any]:
+        """What normalises a term across the candidates of one decision."""
+        lats = [self.te.path_latency(sp, cl, sl) for sp in spines]
+        return {'max_lat': max((x for x in lats if x is not None), default=None),
+                'max_conns': max((self.te.live_conns(sp) for sp in spines), default=0)}
+
+    def score(self, spine: str, cl: str, sl: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        s = self.s
         util = self.te.path_util(spine, cl, sl)
+        conns = self.te.live_conns(spine)
+        balance = 1.0 - conns / ctx['max_conns'] if ctx['max_conns'] else 1.0
         trust = self.te.spines[spine].trust
+        drop = self.te.path_probe_loss(spine, cl, sl)
+        delivery, delivered_n = self.te.delivery(spine)
         lat = self.te.path_latency(spine, cl, sl)
+        max_lat = ctx['max_lat']
         lat_norm = (lat / max_lat) if (lat is not None and max_lat) else 0.0
-        total = (self.s['weight_load'] * (1.0 - min(util, 1.0))
-                 + self.s['weight_trust'] * trust
-                 + self.s['weight_latency'] * (1.0 - lat_norm))
-        return {'util': round(util, 5), 'trust': round(trust, 4),
+        terms = {
+            'weight_load': 1.0 - min(util, 1.0),
+            'weight_balance': balance,
+            'weight_trust': trust,
+            'weight_drop': 1.0 - (drop or 0.0),
+            'weight_delivery': delivery,
+            'weight_latency': 1.0 - lat_norm,
+        }
+        wsum = sum(s.get(k, 0.0) for k in terms) or 1.0
+        total = sum(s.get(k, 0.0) * v for k, v in terms.items()) / wsum
+        return {'util': round(util, 5), 'conns': conns, 'balance': round(balance, 4),
+                'trust': round(trust, 4),
+                'drop': None if drop is None else round(drop, 4),
+                'delivery': round(delivery, 4), 'delivered_n': delivered_n,
                 'lat_ms': None if lat is None else round(lat, 3),
                 'score': round(total, 5)}
 
@@ -100,12 +147,12 @@ class PathSelector:
             pick = ordered[zlib.crc32(key) % len(ordered)]
             return PathChoice(pick, 'fabric', mode, f'5-tuple hash over {len(ordered)} up spine(s)')
 
-        bands = {sp: self.te.spines[sp].band for sp in up}
+        acts = self.s.get('trust_acts', True)
+        bands = {sp: (self.te.spines[sp].band if acts else 'full') for sp in up}
         eligible = [sp for sp in up if bands[sp] not in (BAND_QUARANTINED, BAND_PROBATION)]
         on_probation = [sp for sp in up if bands[sp] == BAND_PROBATION]
-        lats = [self.te.path_latency(sp, cl, sl) for sp in up]
-        max_lat = max((x for x in lats if x is not None), default=None)
-        scores = {sp: self.score(sp, cl, sl, max_lat) for sp in up}
+        ctx = self.context(up, cl, sl)
+        scores = {sp: self.score(sp, cl, sl, ctx) for sp in up}
 
         if on_probation and self.rng.random() < self.s['probation_fraction']:
             pick = self.rng.choice(on_probation)
@@ -131,12 +178,12 @@ class PathSelector:
         eligible spine other than it (deterministic: no sampling, no epsilon)."""
         cl, sl = conn.client_leaf, conn.server_leaf
         up = [sp for sp in self.candidates(cl, sl) if sp != exclude]
-        good = [sp for sp in up if self.te.spines[sp].band not in (BAND_QUARANTINED,
-                                                                   BAND_PROBATION)]
+        acts = self.s.get('trust_acts', True)
+        good = [sp for sp in up if not acts or self.te.spines[sp].band not in (
+            BAND_QUARANTINED, BAND_PROBATION)]
         pool = good or up
         if not pool:
             return None
-        lats = [self.te.path_latency(sp, cl, sl) for sp in pool]
-        max_lat = max((x for x in lats if x is not None), default=None)
-        return max(pool, key=lambda sp: (self.score(sp, cl, sl, max_lat)['score'],
+        ctx = self.context(pool, cl, sl)
+        return max(pool, key=lambda sp: (self.score(sp, cl, sl, ctx)['score'],
                                          -self.te.spines[sp].dpid))

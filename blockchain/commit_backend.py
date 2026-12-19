@@ -25,6 +25,7 @@ from blockchain.ledger import Ledger
 from blockchain.raft import LogEntry, RaftNode, Transport
 from blockchain.verifier import BatchRejected, TrustReplay, config_hash
 from contracts.block_schema import Block
+from contracts.switch_trust import record_from_dict
 from contracts.trust_update import TrustUpdate
 
 logger = logging.getLogger(__name__)
@@ -384,8 +385,8 @@ class RaftBackend:
         result: Optional[CommitResult] = None
         if entry.payload is not None:
             try:
-                updates = [TrustUpdate(**u) for u in entry.payload['trust_updates']]
-            except (KeyError, TypeError) as exc:
+                updates = [record_from_dict(u) for u in entry.payload['trust_updates']]
+            except (KeyError, TypeError, ValueError) as exc:
                 logger.error(
                     "%s: could not decode committed entry %d (%s)",
                     self.node.node_id, entry.index, exc,

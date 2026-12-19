@@ -329,15 +329,16 @@ def _te_graph_block(cfg: Dict[str, Any], fabric) -> Dict[str, Any]:
     }
     if s['enabled']:
         block['mode'] = s['mode']
-        block['weights'] = {'load': s['weight_load'], 'trust': s['weight_trust'],
-                            'latency': s['weight_latency']}
+        block['weights'] = {'load': s['weight_load'], 'balance': s['weight_balance'],
+                            'trust': s['weight_trust'], 'drop': s['weight_drop'],
+                            'delivery': s['weight_delivery'], 'latency': s['weight_latency']}
         block['util_threshold'] = s['util_threshold']
         block['path_selection'] = {
             'static': 'static: every inter-leaf connection uses s0',
             'ecmp': 'ECMP: 5-tuple hash over the up spines (blind to load and trust)',
-            'load': 'load-aware: best of 2 spines by link utilisation',
-            'trust': 'trust-aware: best of 2 spines by switch trust',
-            'full': 'load + trust + latency: best of 2 spines by PathScore',
+            'load': 'load-aware: best of 2 spines by link utilisation and connection balance',
+            'trust': 'trust-aware: best of 2 spines by switch trust, packet drop and delivery',
+            'full': 'full PathScore (load, balance, trust, drop, delivery, latency): best of 2 spines',
         }[s['mode']]
     else:
         block['path_selection'] = 'static: every inter-leaf connection uses s0 (te.enabled: false)'
@@ -1863,6 +1864,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
         while True:
             hub.sleep(self.monitor_interval_s)
             self.te.reap(max_age)
+            self.te.mark_unanswered()
             if not getattr(self, '_teardown', False):
                 self._te_witness_step()
             snap = self.te.snapshot()
@@ -1879,8 +1881,11 @@ class TrustBalancerApp(app_manager.OSKenApp):
         hot = {sp: any(l.measured_util >= thr for l in self.te.links.values() if l.spine == sp)
                for sp in self.te.spines}
         for v in self.hop_witness.evaluate(hot):
+            before = self.te.spines[v.spine].trust if v.spine in self.te.spines else None
             change = self.te.apply_verdict(v)
             sp = self.te.spines[v.spine]
+            if before is not None:
+                self._ledger_switch_trust(v.spine, change or 'verdict', before, v)
             if v.verdict != 'insufficient':
                 self.bus.publish('hop_witness', **v.as_dict(), trust=round(sp.trust, 4),
                                  band=sp.band)
@@ -1889,29 +1894,61 @@ class TrustBalancerApp(app_manager.OSKenApp):
             elif change == 'release':
                 self._on_switch_release(v.spine)
         for name in self.te.tick_bands():
+            self._ledger_switch_trust(name, 'probation', self.te.spines[name].trust, None)
             logger.warning("Spine %s on probation: trial connections only", name)
             self.bus.publish('switch_probation', spine=name,
                              trust=round(self.te.spines[name].trust, 4))
 
+    def _ledger_switch_trust(self, spine: str, event: str, before: float, v) -> None:
+        """Phase 10: a switch-trust change, or a band change, goes on the
+        ledger as a SwitchTrustRecord. A verdict that left trust where it was
+        (a clean window on a fully trusted spine) is not worth a record."""
+        if not self.te_cfg['ledger_records']:
+            return
+        sp = self.te.spines[spine]
+        if event == 'verdict' and abs(sp.trust - before) < 1e-9:
+            return
+        from contracts.switch_trust import SwitchTrustRecord
+        self.state.record_switch_trust(SwitchTrustRecord(
+            switch_id=spine, event=event, trust_before=round(before, 6),
+            trust_after=round(sp.trust, 6), band=sp.band,
+            verdict=getattr(v, 'verdict', None),
+            loss=None if v is None else round(float(v.loss), 6),
+            packets_in=None if v is None else int(v.packets_in),
+            confirmed=bool(getattr(v, 'confirmed', False)),
+            acted=bool(self.te_cfg['trust_acts']),
+        ))
+
     def _on_switch_quarantine(self, v) -> None:
         t0 = time.monotonic()
+        sp = self.te.spines[v.spine]
+        if not self.te_cfg['trust_acts']:
+            # Trust-blind mode: the verdict is recorded and published (so the
+            # experiment can time detection in this arm too) but not acted on.
+            logger.warning("SWITCH QUARANTINE (observed only, te.mode=%s): %s verdict=%s "
+                           "trust=%.3f", self.te_cfg['mode'], v.spine, v.verdict, sp.trust)
+            self.bus.publish('switch_quarantine', spine=v.spine, verdict=v.verdict,
+                             evidence=v.as_dict(), trust=round(sp.trust, 4), moved=0,
+                             rules_changed=0, acted=False,
+                             react_ms=round((time.monotonic() - t0) * 1000.0, 3))
+            return
         rules = self.forwarding.on_spine_trust(self._datapaths, v.spine, avoid=True)
         moved = self._resteer_off(v.spine, f'spine {v.spine} quarantined ({v.verdict})')
-        sp = self.te.spines[v.spine]
         logger.warning("SWITCH QUARANTINE: %s verdict=%s loss=%.3f trust=%.3f -- "
                        "%d connection(s) moved, %d forwarding rule(s) re-pointed",
                        v.spine, v.verdict, v.loss, sp.trust, moved, len(rules))
         self.bus.publish('switch_quarantine', spine=v.spine, verdict=v.verdict,
                          evidence=v.as_dict(), trust=round(sp.trust, 4), moved=moved,
-                         rules_changed=len(rules),
+                         rules_changed=len(rules), acted=True,
                          react_ms=round((time.monotonic() - t0) * 1000.0, 3))
 
     def _on_switch_release(self, spine: str) -> None:
-        rules = self.forwarding.on_spine_trust(self._datapaths, spine, avoid=False)
+        acted = self.te_cfg['trust_acts']
+        rules = self.forwarding.on_spine_trust(self._datapaths, spine, avoid=False) if acted else []
         sp = self.te.spines[spine]
         logger.warning("SWITCH RECOVERED: %s trust=%.3f after probation", spine, sp.trust)
         self.bus.publish('switch_recovered', spine=spine, trust=round(sp.trust, 4),
-                         rules_changed=len(rules))
+                         rules_changed=len(rules), acted=acted)
 
     def _probe_loop(self) -> None:
         while not getattr(self, '_teardown', False):
@@ -2219,6 +2256,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             # above, so it keeps judging the client on fresh evidence.
             self.bus.publish(
                 'report', device=device_id, node=node_id, status=status,
+                client_ip=client_ip, client_port=vip_src_port,
                 latency_ms=round(latency_ms, 2),
                 trust=round(self.state.trust_calc.get_score(node_id), 4),
                 charged=False, attribution='witness_discounted',
@@ -2237,6 +2275,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             # never asked. See panel_fix.md §3.17 / §6.9.
             self.bus.publish(
                 'report', device=device_id, node=node_id, status=status,
+                client_ip=client_ip, client_port=vip_src_port,
                 latency_ms=round(latency_ms, 2),
                 trust=round(self.state.trust_calc.get_score(node_id), 4),
                 charged=False, attribution='resteer_inherited',
@@ -2261,6 +2300,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             # from this), and the loss is still published, so PDR counts it.
             self.bus.publish(
                 'report', device=device_id, node=node_id, status=status,
+                client_ip=client_ip, client_port=vip_src_port,
                 latency_ms=round(latency_ms, 2),
                 trust=round(self.state.trust_calc.get_score(node_id), 4),
                 charged=False, attribution='spine_blamed',
@@ -2313,6 +2353,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
         )
         self.bus.publish(
             'report', device=device_id, node=node_id, status=status,
+            client_ip=client_ip, client_port=vip_src_port,
             latency_ms=round(latency_ms, 2), trust=round(score, 4),
             claimed_cpu=round(claimed_cpu, 4), observed_load=round(observed, 4),
             # Both sides of the H comparison, recorded so a run's honesty

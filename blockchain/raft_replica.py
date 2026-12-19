@@ -51,7 +51,7 @@ from blockchain.commit_backend import RaftBackend
 from blockchain.verifier import TrustReplay
 from blockchain.raft import FileStorage
 from blockchain.raft_transport import TcpTransport
-from contracts.trust_update import TrustUpdate
+from contracts.switch_trust import record_from_dict
 
 logger = logging.getLogger(__name__)
 
@@ -159,9 +159,9 @@ def _make_handler(backend: RaftBackend, auth_token: Optional[str] = None):
             rows = body.get('updates', []) if isinstance(body, dict) else body
 
             try:
-                updates = [TrustUpdate(**row) for row in rows]
-            except TypeError as exc:
-                self._write_json(400, {'error': f'malformed TrustUpdate row: {exc}'})
+                updates = [record_from_dict(row) for row in rows]
+            except (TypeError, ValueError) as exc:
+                self._write_json(400, {'error': f'malformed ledger record row: {exc}'})
                 return
 
             config_hash = body.get('config_hash') if isinstance(body, dict) else None

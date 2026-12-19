@@ -1075,6 +1075,17 @@ class TrustState:
         with self._lock:
             self._flush_pending_locked()
 
+    def record_switch_trust(self, rec) -> None:
+        """Batch a SwitchTrustRecord (contracts/switch_trust.py) for the
+        ledger, in the same blocks as the server trust updates. It touches no
+        server score and no detector state: it is only recorded."""
+        with self._lock:
+            self._pending_updates.append(rec)
+            if self._oldest_pending_at is None:
+                self._oldest_pending_at = time.time()
+            if len(self._pending_updates) >= self.max_updates_per_block:
+                self._flush_pending_locked()
+
     def flush_if_stale(self) -> bool:
         """Commit whatever is pending if it has been waiting longer than
         block_commit_timeout_s. Call this periodically (e.g. from the same loop

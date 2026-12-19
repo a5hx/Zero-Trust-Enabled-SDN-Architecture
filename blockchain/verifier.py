@@ -36,6 +36,7 @@ import json
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
+from contracts.switch_trust import is_switch_record
 from contracts.trust_update import TrustUpdate
 from trust_engine.trust_calculator import TrustCalculator
 
@@ -91,6 +92,7 @@ class TrustReplay:
         self._calc = TrustCalculator(**self.params)
         self.checked = 0
         self.rejected = 0
+        self.skipped = 0             # switch-trust records: recorded, not re-verified
 
     def score(self, node: str) -> float:
         return self._calc.get_score(node)
@@ -101,15 +103,24 @@ class TrustReplay:
 
         A batch computed under another trust configuration is rejected whole
         and does not advance the replay: its scores mean nothing here.
+
+        Switch-trust records (contracts/switch_trust.py) are not server
+        scores: they are skipped -- never rejected, never fed to the server
+        replay -- in either case. Positions still index the whole batch.
         """
+        switch = [is_switch_record(u) for u in updates]
+        self.skipped += sum(switch)
         if batch_config_hash != self.hash:
-            self.checked += len(updates)
-            self.rejected += len(updates)
-            return [Rejection(i, u.edge_node_id, CONFIG, u.trust_score_before,
-                              u.trust_score_after, None, None, u.timestamp)
-                    for i, u in enumerate(updates)]
+            out = [Rejection(i, u.edge_node_id, CONFIG, u.trust_score_before,
+                             u.trust_score_after, None, None, u.timestamp)
+                   for i, u in enumerate(updates) if not switch[i]]
+            self.checked += len(out)
+            self.rejected += len(out)
+            return out
         out: List[Rejection] = []
         for i, u in enumerate(updates):
+            if switch[i]:
+                continue
             expected_before = self._calc.get_score(u.edge_node_id)
             probe = TrustUpdate(**u.to_dict())
             expected_after = self._calc.update(probe)
@@ -122,7 +133,7 @@ class TrustReplay:
                 out.append(Rejection(i, u.edge_node_id, reason, u.trust_score_before,
                                      u.trust_score_after, expected_before,
                                      expected_after, u.timestamp))
-        self.checked += len(updates)
+        self.checked += len(updates) - sum(switch)
         self.rejected += len(out)
         return out
 

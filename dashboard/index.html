@@ -90,6 +90,8 @@
   #topo { display: block; width: 100%; height: auto; background: #0b0f14; }
   .link { stroke: #30363d; stroke-width: 2; fill: none; }
   .link.hot { stroke: var(--accent); stroke-width: 2.5; }
+  .link.sel { stroke: var(--accent); stroke-width: 4; opacity: 1; }
+  .spineX { fill: var(--bad); font-size: 16px; font-weight: 700; }
   .link.dead { stroke: var(--bad); stroke-width: 2; stroke-dasharray: 5 4; opacity: .75; }
   .nodeLabel { fill: var(--text); font-size: 11px; text-anchor: middle; }
   .nodeSub { fill: var(--muted); font-size: 9px; text-anchor: middle; }
@@ -484,7 +486,7 @@
         <span><span class="sw" style="background:var(--bad)"></span><b>quarantined</b> — VIP rules deleted</span>
         <span><span class="sw" style="background:var(--accent)"></span><b>request</b> → server</span>
         <span><span class="sw" style="background:var(--vip)"></span><b>reply</b> → client</span>
-        <span id="fabricLegend" style="display:none"><span class="sw" style="background:var(--accent)"></span><b>spine link</b> — width = measured load (port counters), label = Mb/s</span>
+        <span id="fabricLegend" style="display:none"><span class="sw" style="background:var(--accent)"></span><b>spine link</b> — colour = utilisation, width = measured load (port counters), label = Mb/s · % of capacity; click a spine to highlight its connections</span>
       </div>
     </div>
 
@@ -687,6 +689,8 @@ const S = {
   te: null,           // latest `te_snapshot` (per-spine / per-link fabric state)
   linkDown: new Set(),// 'spine|leaf' links reported down (`link_state`)
   spineDown: new Set(),// spines whose controller connection is gone
+  selSpine: null,     // spine clicked on the map: its connections are highlighted
+  lastPath: null,     // latest inter-leaf `path` decision, for the PathScore breakdown
   optimizer: null,    // {weights:[w1,w2,w3], arms:[...], lastReward, outcomes}
   weights: null,      // live EdgeScore weights {w1_trust,w2_cpu,w3_latency}
   dropped: {},        // node -> cumulative dropped packets (from drop rules)
@@ -1057,8 +1061,8 @@ function layoutLeafSpine(topo) {
 function pathFor(iotId, srvId, spine) {
   const cs = clientSwitch(iotId), ss = 's' + srvId.replace('srv', '');
   if (!cs || !S.pos[cs] || !S.pos[ss]) return null;
-  // Leaf-spine: path selection is not built yet, so every inter-leaf
-  // connection crosses the default spine the controller reports.
+  // Leaf-spine: the spine the connection's `path` event named; without one
+  // (TE off, or the event not seen yet) the default spine the controller reports.
   const via = spine || (S.topo && S.topo.te && S.topo.te.default_spine) || 's0';
   const ids = cs === ss
     ? [iotId, cs, srvId]
@@ -1151,6 +1155,16 @@ function drawTopology() {
       const t = el('text', { x: p.x, y: p.y + 4, class: 'nodeLabel' });
       t.textContent = n.id;
       g.append(t);
+      if (n.role === 'spine') {
+        // Red cross over a quarantined spine (filled by renderFabricLoad), and
+        // a click selects the spine: its live connections are highlighted.
+        const x = el('text', { x: p.x + w / 2 - 2, y: p.y - 6, class: 'spineX',
+                               'data-x': n.id, 'text-anchor': 'middle' });
+        x.textContent = '';
+        g.append(x);
+        g.style.cursor = 'pointer';
+        g.addEventListener('click', () => selectSpine(n.id));
+      }
     }
     gNodes.append(g);
   }
@@ -1264,22 +1278,50 @@ function rebuildPaths(flows) {
     t.textContent = S.quarantined.has(id) ? 'no rules' : (v > 0 ? `${v.toFixed(0)} pkt/s` : '');
   });
 
-  // Highlight the links that are actually carrying traffic right now. Rebuilt
-  // from scratch each poll so a link goes cold as soon as its flow does.
-  const hot = new Set();
-  for (const p of paths.values()) {
+  applyLinkHighlights();
+}
+
+// Highlight the links that are actually carrying traffic right now. Rebuilt
+// from scratch each poll so a link goes cold as soon as its flow does. With a
+// spine selected (click on the map), the links of the live connections riding
+// that spine are drawn bold.
+function applyLinkHighlights() {
+  const hot = new Set(), selHot = new Set();
+  for (const p of S.paths.values()) {
     const ids = hopIds(p);
+    const sel = S.selSpine && ids.includes(S.selSpine);
     for (let i = 0; i < ids.length - 1; i++) {
-      hot.add(`${ids[i]}|${ids[i + 1]}`);
-      hot.add(`${ids[i + 1]}|${ids[i]}`);
+      for (const k of [`${ids[i]}|${ids[i + 1]}`, `${ids[i + 1]}|${ids[i]}`]) {
+        hot.add(k);
+        if (sel) selHot.add(k);
+      }
     }
   }
+  if (!gLinks) return;
   gLinks.querySelectorAll('line').forEach(l => {
     const cls = l.getAttribute('class');
     if (cls.includes('dead')) return;
     const key = `${l.dataset.a}|${l.dataset.b}`;
-    l.setAttribute('class', hot.has(key) ? 'link hot' : 'link');
+    l.setAttribute('class', selHot.has(key) ? 'link sel' : hot.has(key) ? 'link hot' : 'link');
   });
+}
+
+// The live connections riding `spine`: from the flow rules seen this poll
+// (S.paths), forward direction only, one entry per client -> server.
+function connsOnSpine(spine) {
+  const out = new Map();
+  for (const p of S.paths.values()) {
+    if (p.spine !== spine || p.dir === 'rev') continue;
+    const k = `${p.client}|${p.node}`;
+    out.set(k, { client: p.client, node: p.node, pps: (out.get(k) ? out.get(k).pps : 0) + p.pps });
+  }
+  return [...out.values()].sort((a, b) => b.pps - a.pps);
+}
+
+function selectSpine(id) {
+  S.selSpine = S.selSpine === id ? null : id;
+  applyLinkHighlights();
+  renderFabricLoad();
 }
 
 // The node ids a path traverses, in forward (client -> server) order.
@@ -1978,12 +2020,18 @@ function log(ev) {
            + ` · trust ${ev.trust.toFixed(2)}`;
       break;
     case 'switch_quarantine':
-      desc = `<span style="color:var(--bad)">SPINE QUARANTINED</span> <b>${esc(ev.spine)}</b> — ${esc(ev.verdict)}, `
-           + `loss ${(100 * ev.evidence.loss).toFixed(1)}% over ${ev.evidence.packets_in} pkts; `
-           + `${ev.moved} connection(s) moved, ${ev.rules_changed} forwarding rule(s) re-pointed in ${ev.react_ms} ms`;
+      desc = ev.acted === false
+        ? `<span style="color:var(--warn)">spine verdict (observed only)</span> <b>${esc(ev.spine)}</b> — ${esc(ev.verdict)}, `
+          + `loss ${(100 * ev.evidence.loss).toFixed(1)}% over ${ev.evidence.packets_in} pkts; `
+          + `not acted on: this TE mode is trust-blind`
+        : `<span style="color:var(--bad)">SPINE QUARANTINED</span> <b>${esc(ev.spine)}</b> — ${esc(ev.verdict)}, `
+          + `loss ${(100 * ev.evidence.loss).toFixed(1)}% over ${ev.evidence.packets_in} pkts; `
+          + `${ev.moved} connection(s) moved, ${ev.rules_changed} forwarding rule(s) re-pointed in ${ev.react_ms} ms`;
       break;
     case 'switch_probation': desc = `spine <b>${esc(ev.spine)}</b> on probation — trial connections only (trust ${ev.trust.toFixed(2)})`; break;
-    case 'switch_recovered': desc = `spine <b>${esc(ev.spine)}</b> <span style="color:var(--good)">recovered</span> — back in full use (trust ${ev.trust.toFixed(2)})`; break;
+    case 'switch_recovered': desc = ev.acted === false
+        ? `spine <b>${esc(ev.spine)}</b> verdict cleared (observed only; trust ${ev.trust.toFixed(2)})`
+        : `spine <b>${esc(ev.spine)}</b> <span style="color:var(--good)">recovered</span> — back in full use (trust ${ev.trust.toFixed(2)})`; break;
     case 'reroute':
       desc = `${ev.client_ip}:${ev.client_port} re-steered <b>${ev.from_node}</b> → `
            + `<b>${ev.to_node}</b> (${ev.resteer_ms} ms after collapse)`;
@@ -2125,6 +2173,8 @@ function resetForTopology(graph, ts) {
   S.te = null;
   S.linkDown = new Set();
   S.spineDown = new Set();
+  S.selSpine = null;
+  S.lastPath = null;
   drawTopology();
   renderNodeStructure();
   renderTrust();
@@ -2268,6 +2318,10 @@ function handle(ev) {
     case 'path':
       if (ev.spine) S.connSpine.set(`${ev.client_ip}:${ev.client_port}`, ev.spine);
       if (S.connSpine.size > 6000) S.connSpine.delete(S.connSpine.keys().next().value);
+      if (ev.kind === 'fabric' && ev.scores && Object.keys(ev.scores).length) {
+        S.lastPath = ev;
+        scheduleFabricRender();
+      }
       return;   // one per connection: too frequent to log
 
     case 'path_reroute':
@@ -3821,6 +3875,16 @@ function renderFabricLoad() {
         line.style.strokeWidth = String(1.5 + 5 * rel);
         line.style.opacity = r.bps ? String(0.45 + 0.55 * rel) : '';
       }
+      // A selected spine: its links stand out, the other spines' links fade.
+      if (S.selSpine) {
+        if (r.l.a === S.selSpine) {
+          line.style.strokeWidth = String(Math.max(3.5, parseFloat(line.style.strokeWidth) || 0));
+          line.style.opacity = '1';
+          if (!r.down && !r.bps) line.style.stroke = 'var(--accent)';
+        } else {
+          line.style.opacity = '0.2';
+        }
+      }
     }
     if (lbl) {
       lbl.textContent = r.down ? 'DOWN'
@@ -3829,12 +3893,14 @@ function renderFabricLoad() {
     }
   }
 
-  // ---- spine boxes: border by trust band.
+  // ---- spine boxes: border by trust band; a red cross on a quarantined one.
   if (snap && gNodes) {
     for (const sp of snap.spines) {
       const g = gNodes.querySelector(`g[data-id="${sp.spine}"]`);
       const box = g && g.querySelector('rect');
       if (!box) continue;
+      const x = g.querySelector(`text[data-x="${sp.spine}"]`);
+      if (x) x.textContent = sp.band === 'quarantined' ? '✕' : '';
       box.style.stroke = !sp.connected ? '#484f58'
         : sp.band === 'quarantined' ? 'var(--bad)'
         : (sp.band === 'suspect' || sp.band === 'probation') ? 'var(--warn)' : '';
@@ -3862,7 +3928,10 @@ function renderFabricLoad() {
       ${tile('live connections', `${snap.conns}`, `${snap.conns_local} of them same-leaf (no spine needed)`)}
       ${tile('reroutes / min', `${snap.reroutes_per_min}`, 'Live connections moved between spines in the last minute (congestion, failure or quarantine)')}
       ${tile('path decision', snap.decision_ms_mean == null ? '—' : `${snap.decision_ms_mean} ms`, `p95 ${snap.decision_ms_p95} ms — time to choose a spine, on top of the server choice`)}
-      ${tile('mode', esc(snap.mode), 'te.mode')}
+      ${tile('mode', esc(snap.mode) + (['static', 'ecmp', 'load'].includes(snap.mode) ? ' <span class="m">· trust-blind</span>' : ''),
+             ['static', 'ecmp', 'load'].includes(snap.mode)
+               ? 'te.mode. Trust-blind: switch trust is computed and shown, but no spine is avoided because of it'
+               : 'te.mode')}
     </div>`;
   }
   let table;
@@ -3909,9 +3978,61 @@ function renderFabricLoad() {
   const probes = pr ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">Path probes:
        ${pr.sent} sent, ${pr.received} back, <span style="${pr.lost ? 'color:var(--bad)' : ''}">${pr.lost} lost</span>,
        ${pr.pending} in flight. Latency is the probe round trip minus half of each end leaf\'s self-probe (the same PacketOut/PacketIn path with no fabric links).</div>` : '';
-  document.getElementById('te').innerHTML = head + metrics + table + probes
+  let selected = '';
+  if (S.selSpine) {
+    const cs = connsOnSpine(S.selSpine);
+    const items = cs.slice(0, 12).map(c => `<span class="m">${esc(c.client)} → ${esc(c.node)}${
+      c.pps > 0 ? ` (${c.pps.toFixed(0)} pkt/s)` : ''}</span>`).join(' · ');
+    selected = `<div style="font-size:12px;margin:8px 0">Selected spine <b>${esc(S.selSpine)}</b>:
+      ${cs.length ? `${cs.length} live connection${cs.length === 1 ? '' : 's'}, highlighted on the map — ${items}${
+        cs.length > 12 ? ` <span class="m">+${cs.length - 12} more</span>` : ''}`
+        : '<span class="m">no live connections</span>'}
+      <span class="m">(click the spine again to clear)</span></div>`;
+  }
+  document.getElementById('te').innerHTML = head + metrics + selected + table
+    + pathScoreHtml(te) + probes
     + `<div style="font-size:10px;color:var(--muted);margin-top:6px">Load and utilisation are OFPPortStats counters at each spine port;
        utilisation is per direction against the configured link rate (the switch cannot report a tc-imposed rate).</div>`;
+}
+
+// The latest inter-leaf path decision, term by term: what each spine scored
+// on every PathScore parameter, with the weights the controller uses
+// (controller/path_selector.py). Distance, cost and hop count are not terms:
+// every leaf-spine path is leaf -> spine -> leaf over identical links.
+const PATH_TERMS = [
+  ['load', 'link load', 'w_load · (1 − util)', s => 1 - Math.min(s.util, 1), s => `${(100 * s.util).toFixed(2)}% util`],
+  ['balance', 'load balancing', 'w_balance · (1 − conns/max)', s => s.balance, s => `${s.conns} live conns`],
+  ['trust', 'switch trust', 'w_trust · T_switch', s => s.trust, s => s.trust.toFixed(2)],
+  ['drop', 'packet drop', 'w_drop · (1 − probe loss)', s => 1 - (s.drop || 0), s => s.drop == null ? 'no probes yet' : `${(100 * s.drop).toFixed(1)}% lost`],
+  ['delivery', 'packets delivered', 'w_delivery · delivery ratio', s => s.delivery, s => `${(100 * s.delivery).toFixed(1)}% of ${s.delivered_n}`],
+  ['latency', 'latency', 'w_latency · (1 − lat/max)', null, s => s.lat_ms == null ? 'not measured' : `${s.lat_ms} ms`],
+];
+
+function pathScoreHtml(te) {
+  const ev = S.lastPath;
+  const w = te.weights;
+  if (!ev || !w) return '';
+  const spines = Object.keys(ev.scores);
+  const wsum = PATH_TERMS.reduce((a, [k]) => a + (w[k] || 0), 0) || 1;
+  const rows = PATH_TERMS.map(([k, name, formula, val, raw]) => {
+    const cells = spines.map(sp => {
+      const sc = ev.scores[sp];
+      const v = val ? val(sc) : null;
+      return `<td class="num" style="${sp === ev.spine ? 'font-weight:600' : ''}">${
+        v == null ? '' : v.toFixed(3)} <span class="m">${esc(raw(sc))}</span></td>`;
+    }).join('');
+    const off = !(w[k] > 0);
+    return `<tr style="${off ? 'opacity:.45' : ''}"><td>${name}</td>
+      <td class="num">${(w[k] || 0).toFixed(2)}</td><td class="m">${formula}</td>${cells}</tr>`;
+  }).join('');
+  const total = spines.map(sp => `<td class="num" style="${sp === ev.spine ? 'color:var(--good);font-weight:700' : ''}">${
+    ev.scores[sp].score.toFixed(3)}${sp === ev.spine ? ' ✓' : ''}</td>`).join('');
+  return `<div style="font-size:12px;margin-top:10px"><b>PathScore</b> — latest inter-leaf decision:
+      ${esc(ev.client_ip)} → ${esc(ev.node)} (${esc(ev.client_leaf || '?')} → ${esc(ev.server_leaf || '?')}),
+      <b>${esc(ev.spine)}</b> chosen — ${esc(ev.reason)}, ${ev.decision_ms} ms.
+      <span class="m">Score = weighted mean of the terms (weights sum ${wsum.toFixed(2)}); greyed = off in mode ${esc(ev.mode)}.</span></div>
+    <table><tr><th>parameter</th><th>weight</th><th>term</th>${spines.map(sp => `<th>${esc(sp)}</th>`).join('')}</tr>
+    ${rows}<tr><td><b>PathScore</b></td><td></td><td></td>${total}</tr></table>`;
 }
 
 // ------------------------------------------------------ network coding ----

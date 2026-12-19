@@ -501,3 +501,135 @@ def test_teardown_is_not_a_fabric_failure(app):
     _port_status(app, link.leaf_dpid, link.leaf_port, down=True)
     app.state_change_handler(mock.Mock(datapath=app._datapaths[1], state=DEAD_DISPATCHER))
     assert link.up and app.te.spines['s0'].connected and not app.forwarding.links_down
+
+
+# ------------------------------------------------ trust-blind baselines ---- #
+@pytest.mark.parametrize('mode,acts', [('static', False), ('ecmp', False), ('load', False),
+                                       ('trust', True), ('full', True)])
+def test_only_trust_and_full_act_on_switch_trust(mode, acts):
+    assert te_settings(_cfg(mode))['trust_acts'] is acts
+
+
+def test_load_mode_ignores_bands_so_it_is_a_true_baseline():
+    te, _ = _te('load', epsilon=0.0, expected_conn_kbps=2000)
+    te.spines['s6'].band = BAND_QUARANTINED
+    te.spines['s5'].band = BAND_PROBATION
+    sel = PathSelector(te, random.Random(4))
+    cs = []
+    for p in range(30):
+        cs.append(_choose(sel, port=p))
+        te.open(iot_ip(1), p, 'srv3', cs[-1].spine)
+    picks = Counter(c.spine for c in cs)
+    assert picks['s6'] > 0 and picks['s5'] > 0
+    assert not any(c.trial for c in cs)
+    conn = te.open(iot_ip(1), 7000, 'srv3', 's6')
+    # Re-steering (failure handling) may still pick a "quarantined" spine.
+    assert te.path_blamed(conn) is False
+    for sp in ('s0', 's5'):
+        te.links[(sp, 's3')].up = False
+    assert PathSelector(te).best_alternative(conn, exclude='s0') == 's6'
+
+
+# ------------------------------------------- PathScore parameters ---- #
+def _only(**w):
+    """te kwargs: every PathScore weight 0 except those given."""
+    base = {k: 0.0 for k in ('weight_load', 'weight_balance', 'weight_trust', 'weight_drop',
+                             'weight_delivery', 'weight_latency')}
+    base.update(w)
+    return base
+
+
+def test_default_weights_cover_six_terms_and_modes_keep_their_family():
+    s = te_settings(_cfg('full'))
+    w = ('weight_load', 'weight_balance', 'weight_trust', 'weight_drop', 'weight_delivery',
+         'weight_latency')
+    assert abs(sum(s[k] for k in w) - 1.0) < 1e-9 and all(s[k] > 0 for k in w)
+    load = te_settings(_cfg('load'))
+    assert load['weight_load'] > 0 and load['weight_balance'] > 0
+    assert load['weight_trust'] == load['weight_drop'] == load['weight_delivery'] == 0.0
+    trust = te_settings(_cfg('trust'))
+    assert trust['weight_trust'] > 0 and trust['weight_drop'] > 0 and trust['weight_delivery'] > 0
+    assert trust['weight_load'] == trust['weight_balance'] == trust['weight_latency'] == 0.0
+    with pytest.raises(ValueError):
+        te_settings(_cfg('full', weight_drop=-0.1))
+    with pytest.raises(ValueError):
+        te_settings(_cfg('full', **_only()))
+
+
+def test_score_is_a_weighted_mean_in_0_1_and_reports_every_term():
+    te, _ = _te('full')
+    sel = PathSelector(te)
+    ctx = sel.context(['s0', 's5', 's6'], 's1', 's3')
+    sc = sel.score('s5', 's1', 's3', ctx)
+    for k in ('util', 'conns', 'balance', 'trust', 'drop', 'delivery', 'delivered_n', 'lat_ms', 'score'):
+        assert k in sc
+    assert sc['score'] == pytest.approx(1.0)          # idle, trusted, no evidence of loss
+    te.spines['s5'].trust = 0.0
+    assert sel.score('s5', 's1', 's3', ctx)['score'] == pytest.approx(0.75)   # 1 - w_trust
+
+
+def test_packet_drop_on_the_path_lowers_its_score_and_steers_away():
+    te, _ = _te('full', epsilon=0.0, **_only(weight_drop=1.0))
+    for _ in range(10):
+        te.record_probe('s5', 's1', 's3', 1.0)
+        te.record_probe('s6', 's1', 's3', None if _ % 2 else 1.0)    # 50% lost
+        te.record_probe('s0', 's1', 's3', 1.0)
+    assert te.path_probe_loss('s6', 's1', 's3') == pytest.approx(0.5)
+    assert te.path_probe_loss('s6', 's2', 's4') is None             # other path: no evidence
+    sel = PathSelector(te, random.Random(5))
+    picks = Counter(_choose(sel, port=p).spine for p in range(200))
+    assert picks['s6'] == 0 and picks['s0'] > 0 and picks['s5'] > 0
+
+
+def test_delivery_counts_unanswered_connections_and_takes_back_late_results():
+    te, clock = _te('full')
+    for p in range(4):
+        te.open(iot_ip(1), p, 'srv3', 's5')
+    assert te.delivery('s5') == (1.0, 0)                            # no evidence: no penalty
+    clock.t += te.settings['unanswered_after_s']
+    assert te.mark_unanswered() == 4 and te.mark_unanswered() == 0   # once each
+    ratio, n = te.delivery('s5')
+    assert n == 4 and ratio == pytest.approx(5 / 9)                  # (0 + 5) / (4 + 5)
+    te.move((iot_ip(1), 0), 's6', 'x')                              # moved, then answered
+    te.complete(iot_ip(1), 0, ok=True)
+    assert te.delivery('s5')[1] == 3 and te.delivery('s6') == (1.0, 1)
+
+
+def test_full_avoids_a_spine_that_does_not_deliver_before_any_witness_verdict():
+    te, clock = _te('full', epsilon=0.0, **_only(weight_delivery=1.0))
+    for p in range(20):                                             # s5 swallows everything
+        te.open(iot_ip(2), p, 'srv3', 's5')
+    clock.t += 10
+    te.mark_unanswered()
+    assert te.spines['s5'].trust == 1.0                             # the witness has said nothing
+    sel = PathSelector(te, random.Random(6))
+    picks = Counter(_choose(sel, port=1000 + p).spine for p in range(200))
+    assert picks['s5'] == 0
+
+
+def test_load_balancing_spreads_connections_when_links_are_idle():
+    te, _ = _te('full', epsilon=0.0, **_only(weight_balance=1.0))
+    sel = PathSelector(te, random.Random(7))
+    for p in range(30):
+        c = _choose(sel, port=p)
+        te.open(iot_ip(1), p, 'srv3', c.spine)
+    counts = sorted(te.live_conns(s) for s in ('s0', 's5', 's6'))
+    assert counts[-1] - counts[0] <= 2
+
+
+def test_load_mode_is_blind_to_drop_and_delivery():
+    te, clock = _te('load', epsilon=0.0)
+    for p in range(20):
+        te.open(iot_ip(2), p, 'srv3', 's5')
+        te.record_probe('s5', 's1', 's3', None)
+    clock.t += 10
+    te.mark_unanswered()
+    for p in range(20):
+        te.complete(iot_ip(2), p, ok=False)                         # free the balance term
+    sc = PathSelector(te).score('s5', 's1', 's3', {'max_lat': None, 'max_conns': 0})
+    assert sc['drop'] == 1.0 and sc['delivery'] < 0.3
+    s = te.settings
+    load_only = (s['weight_load'] * (1 - sc['util']) + s['weight_balance'] * 1.0
+                 + s['weight_latency'] * 1.0) / (s['weight_load'] + s['weight_balance']
+                                                 + s['weight_latency'])
+    assert sc['score'] == pytest.approx(load_only, abs=1e-5)      # drop/delivery never enter

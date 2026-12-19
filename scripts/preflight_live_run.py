@@ -219,14 +219,18 @@ def check_topology(cfg: dict) -> None:
     if not te['enabled']:
         warn("te.enabled is false: every inter-leaf connection uses s0, the other spines idle")
         return
-    ok(f"traffic engineering: mode={te['mode']}, weights load={te['weight_load']} "
-       f"trust={te['weight_trust']} latency={te['weight_latency']}")
+    ok(f"traffic engineering: mode={te['mode']}, PathScore weights "
+       f"load={te['weight_load']} balance={te['weight_balance']} trust={te['weight_trust']} "
+       f"drop={te['weight_drop']} delivery={te['weight_delivery']} latency={te['weight_latency']}")
     ok("link failure: PortStatus re-points base forwarding and moves live connections"
        + ("; fast-failover groups on every leaf (data-plane failover)" if te['fast_failover']
           else "; no fast-failover groups (controller reaction only)"))
     ok(f"per-hop witness: loss/disagreement > {te['witness_loss_ratio']:.0%} for "
        f"{te['witness_windows']} windows of >= {te['witness_min_packets']} pkts quarantines a spine; "
-       f"probation after {te['quarantine_hold_s']:g} s")
+       f"probation after {te['quarantine_hold_s']:g} s"
+       + ("" if te['trust_acts'] else
+          f" -- OBSERVED ONLY: mode {te['mode']} is trust-blind, verdicts are published, "
+          f"nothing acts on them"))
     if te['probe_interval_s'] > 0:
         n = len(fab.leaves) * (len(fab.leaves) - 1) // 2 * len(fab.spines)
         ok(f"path probes: {n} every {te['probe_interval_s']:g} s (EtherType 0x88b5), "

@@ -215,3 +215,63 @@ def test_tree_has_no_fabric_charts():
     ctx = _page(_graph(yaml.safe_load(open('config/params_trust_demo.yaml'))))
     ctx.eval('renderFabricCharts();')
     assert ctx.eval("document.getElementById('fabricChartsWrap').style.display") == 'none'
+
+
+def test_quarantined_spine_is_crossed_on_the_map():
+    ctx = _page(_graph(_smoke()))
+    snap = _snap(1)
+    snap['spines'][1]['band'] = 'quarantined'
+    _run(ctx, [snap])
+    ctx.eval('renderFabricLoad();')
+    x = "gNodes.querySelector('g[data-id=\"%s\"]').querySelector('text[data-x=\"%s\"]').textContent"
+    assert ctx.eval(x % ('s5', 's5')) == '✕'
+    assert ctx.eval(x % ('s0', 's0')) == ''
+    snap = _snap(2)
+    _run(ctx, [snap])
+    ctx.eval('renderFabricLoad();')
+    assert ctx.eval(x % ('s5', 's5')) == ''            # recovered: the cross goes
+
+
+def test_clicking_a_spine_highlights_its_connections():
+    ctx = _page(_graph(_smoke()))
+    _run(ctx, [_snap(1)])
+    # Two live connections on s6, one on s0 (as the flow-stats poll leaves them).
+    ctx.eval("""S.paths = new Map([
+      ['a', {pts: [], pps: 30, node: 'srv3', client: 'iot1', dir: 'fwd', spine: 's6'}],
+      ['b', {pts: [], pps: 5,  node: 'srv3', client: 'iot1', dir: 'rev', spine: 's6'}],
+      ['c', {pts: [], pps: 12, node: 'srv4', client: 'iot2', dir: 'fwd', spine: 's6'}],
+      ['d', {pts: [], pps: 50, node: 'srv2', client: 'iot1', dir: 'fwd', spine: 's0'}]]);""")
+    conns = json.loads(ctx.eval("JSON.stringify(connsOnSpine('s6'))"))
+    assert [(c['client'], c['node']) for c in conns] == [('iot1', 'srv3'), ('iot2', 'srv4')]
+    ctx.eval("selectSpine('s6')")
+    assert ctx.eval('S.selSpine') == 's6'
+    te = ctx.eval("document.getElementById('te').innerHTML")
+    assert 'Selected spine <b>s6</b>' in te and '2 live connections' in te
+    assert 'iot1 → srv3' in te and 'iot2 → srv4' in te and 'srv2' not in te.split('Selected')[1].split('<table>')[0]
+    line = "gLinks.querySelector('line[data-a=\"%s\"][data-b=\"s1\"]').style.opacity"
+    assert ctx.eval(line % 's6') == '1' and ctx.eval(line % 's0') == '0.2'
+    ctx.eval("selectSpine('s6')")                      # second click clears
+    assert ctx.eval('S.selSpine') is None
+    assert 'Selected spine' not in ctx.eval("document.getElementById('te').innerHTML")
+
+
+def test_pathscore_breakdown_shows_every_parameter_for_the_latest_decision():
+    g = _graph(_smoke())
+    assert set(g['te']['weights']) == {'load', 'balance', 'trust', 'drop', 'delivery', 'latency'}
+    ctx = _page(g)
+    sc = lambda score, drop, deliv: {'util': 0.01, 'conns': 2, 'balance': 0.5, 'trust': 1.0,
+                                     'drop': drop, 'delivery': deliv, 'delivered_n': 12,
+                                     'lat_ms': 11.2, 'score': score}
+    _run(ctx, [_snap(1), {'type': 'path', 'ts': 2, 'client_ip': '10.0.0.1', 'client_port': 4,
+                          'node': 'srv3', 'client_leaf': 's1', 'server_leaf': 's3', 'spine': 's6',
+                          'kind': 'fabric', 'mode': 'full', 'reason': 'best of 2', 'decision_ms': 0.08,
+                          'scores': {'s0': sc(0.81, None, 1.0), 's5': sc(0.42, 0.5, 0.3),
+                                     's6': sc(0.93, 0.0, 1.0)}}])
+    ctx.eval('renderFabricLoad();')
+    te = ctx.eval("document.getElementById('te').innerHTML")
+    for k in ('PathScore', 'link load', 'load balancing', 'switch trust', 'packet drop',
+              'packets delivered', 'latency', '50.0% lost', 'no probes yet', '30.0% of 12',
+              '0.930 ✓', '<b>s6</b> chosen'):
+        assert k in te, k
+    for k in ('distance', 'hop'):
+        assert k not in te.split('PathScore')[1].lower(), k

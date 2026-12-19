@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
+from contracts.switch_trust import record_from_dict
 from contracts.trust_update import TrustUpdate
 import hashlib
 import json
@@ -23,6 +24,8 @@ class Block:
     merkle_root: str = ''
     proposer_id: str = 'controller'
     raft_term: int = 0  # Placeholder — RAFT added in Semester 2
+    # Server TrustUpdates and, with traffic engineering, SwitchTrustRecords
+    # (contracts/switch_trust.py), told apart by their `kind`.
     trust_updates: List[TrustUpdate] = field(default_factory=list)
     hash: str = ''
 
@@ -70,6 +73,6 @@ class Block:
             merkle_root=data['merkle_root'],
             proposer_id=data['proposer_id'],
             raft_term=int(data['raft_term']),
-            trust_updates=[TrustUpdate(**u) for u in data['trust_updates']],
+            trust_updates=[record_from_dict(u) for u in data['trust_updates']],
             hash=data['hash'],
         )

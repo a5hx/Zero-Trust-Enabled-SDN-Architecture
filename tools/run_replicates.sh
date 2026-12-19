@@ -12,6 +12,10 @@
 #   # any arm X with a config/params_X.yaml, e.g. the heavy-flood experiment
 #   sudo ARMS="flood_off flood_on" tools/run_replicates.sh
 #
+#   # traffic-engineering arms (spine faults need the flag; see
+#   # docs/predictions/te_2026-12-18.txt for the batches)
+#   sudo ZTSDN_ALLOW_SWITCH_ATTACK=1 ARMS="te_t0_full te_t2_full te_t2_ecmp" tools/run_replicates.sh
+#
 # Any arm named <scoreonly|treat>_tNNN runs that parent arm at theta = NNN/100,
 # with its config derived by tools/derive_config.py (theta <= initial_score 0.5).
 #
@@ -194,6 +198,12 @@ run_one() {
   # inherit the previous treatment run's report under its own name.
   if [ data/nfr_report.txt -nt "$dir/.run_started" ]; then
     cp -p data/nfr_report.txt "$dir/r$rep.nfr.txt"
+  fi
+  # Leaf-spine fault/traffic arms: when each spine fault and bulk flow REALLY
+  # started (evaluation/te_report.py times detection from it). Not *.jsonl, so
+  # evaluation.replicates does not mistake it for a run.
+  if [ logs/fabric_actions.jsonl -nt "$dir/.run_started" ]; then
+    cp -p logs/fabric_actions.jsonl "$dir/r$rep.fabric_actions.log"
   fi
   rm -f "$dir/.run_started"
   echo "$arm,r$rep,$start,$end,$rc,$secs,$bytes,$status,$load,$GIT_HEAD" >> "$MANIFEST"

@@ -4,6 +4,7 @@ import logging
 from typing import Dict, Optional, List
 
 from contracts.block_schema import Block
+from contracts.switch_trust import is_switch_record
 from contracts.trust_update import TrustUpdate
 from blockchain.merkle import build_merkle_root
 from blockchain.block import build_block
@@ -112,6 +113,8 @@ class Ledger:
         """
         for block in reversed(self._chain):
             for update in reversed(block.trust_updates):
+                if is_switch_record(update):
+                    continue
                 if update.edge_node_id == node_id:
                     return update.trust_score_after
         return None
@@ -174,5 +177,7 @@ class Ledger:
         scores: Dict[str, float] = {}
         for block in self._chain:
             for update in block.trust_updates:
+                if is_switch_record(update):
+                    continue
                 scores[update.edge_node_id] = update.trust_score_after
         return scores
