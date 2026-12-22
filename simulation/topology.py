@@ -564,19 +564,21 @@ def _auditor_controller(cfg: dict):
 
 
 def _start_fabric_schedule(net: Any, cfg: Dict[str, Any], fabric: Any):
-    """Start the spine-attack and background-traffic schedule
-    (simulation/switch_adversary.py, simulation/background_traffic.py), or
-    return None when neither is configured. Each action that runs is logged to
+    """Start the spine-attack, background-traffic and coded-flow schedule
+    (simulation/switch_adversary.py, simulation/background_traffic.py,
+    simulation/coded_traffic.py), or return None when none is configured. Each action that runs is logged to
     logs/fabric_actions.jsonl with the time it really ran."""
     from pathlib import Path
 
-    from simulation import background_traffic, switch_adversary
+    from simulation import background_traffic, coded_traffic, switch_adversary
 
     def host_cmd(host: str, cmd: str) -> None:
         net.get(host).cmd(cmd)
 
+    controller = (CX_IP, int(cfg['controller'].get('api_port', 8081)))
     actions = (switch_adversary.attack_actions(cfg, fabric)
-               + background_traffic.traffic_actions(cfg, fabric, host_cmd))
+               + background_traffic.traffic_actions(cfg, fabric, host_cmd)
+               + coded_traffic.traffic_actions(cfg, fabric, host_cmd, controller))
     if not actions:
         return None
     actions.sort(key=lambda a: a.t)
@@ -640,9 +642,10 @@ def run_topology(cfg: Dict[str, Any], interactive: bool = False) -> None:
     if trust_mode:
         # Spine attacks and background traffic (TE Phase 7): validated, and the
         # attack flag checked, before anything is built -- not 40 s into a run.
-        from simulation import background_traffic, switch_adversary
+        from simulation import background_traffic, coded_traffic, switch_adversary
         switch_adversary.check_allowed(cfg, topo.fabric)
         background_traffic.parse_background(cfg, topo.fabric)
+        coded_traffic.parse_flows(cfg, topo.fabric)
 
     net = Mininet(
         topo=topo,

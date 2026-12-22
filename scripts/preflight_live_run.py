@@ -243,11 +243,13 @@ def check_topology(cfg: dict) -> None:
 
 
 def check_coding(cfg: dict) -> None:
-    """Only the codec exists so far (simulation/coding.py). A `coding:` block
-    gives the dashboard a codec preview; enabled: true would claim coded
-    transport that is not built, so it is refused rather than ignored."""
+    """A `coding:` block always gives the dashboard a codec preview. With
+    enabled: true and flows, the coded transport runs too: the flows must name
+    real hosts on different leaves, TE must be on (the controller chooses the
+    code), and each spine's UDP port must be free."""
     if not (cfg.get('coding') or {}):
         return
+    from simulation import coded_traffic
     from simulation.coding import coding_settings, preview
     from simulation.fabric import build_fabric
 
@@ -258,8 +260,18 @@ def check_coding(cfg: dict) -> None:
         bad(f"coding block is invalid: {exc}")
         return
     if s['enabled']:
-        bad("coding.enabled: true, but the coded UDP transport is not built yet -- "
-            "set it to false (the dashboard preview still runs)")
+        try:
+            flows = coded_traffic.parse_flows(cfg, build_fabric(cfg))
+        except ValueError as exc:
+            bad(f"coding flows are invalid: {exc}")
+            return
+        if not flows:
+            warn("coding.enabled: true but no coding.flows -- nothing will be sent")
+        else:
+            ports = coded_traffic.spine_ports(cfg, build_fabric(cfg))
+            ok(f"coded transport: {len(flows)} flow(s), {len(ports)} spine sub-flows on UDP "
+               f"{min(ports.values())}-{max(ports.values())}, parity {s['parity']}, "
+               f"code {'adapts to the usable spines' if s['adapt'] else 'fixed (adapt: false)'}")
     spines = [sp.name for sp in build_fabric(cfg).spines]
     p = preview(s['k'], s['n'], s['fragment_bytes'], s['preview_task_bytes'], spines)
     if not p['scenarios'][0]['decoded']:

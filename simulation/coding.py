@@ -1,8 +1,8 @@
 """Erasure coding over several paths: a systematic Cauchy Reed-Solomon code.
 
 docs/sem_min_plan.md Module C. Pure, no network: this module only turns a task
-payload into coded fragments and back. The coded *transport* (UDP sub-flows
-steered one per spine) is a later step; until then the controller uses
+payload into coded fragments and back. The coded *transport* (UDP sub-flows,
+one per spine) is simulation/coded_transport.py; the controller also uses
 `preview()` to run this codec on a task of the configured size and show the
 real sizes on the dashboard.
 
@@ -243,12 +243,64 @@ def coding_settings(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not block:
         return None
     s = {'enabled': False, 'k': 2, 'n': 3, 'fragment_bytes': 1200,
-         'preview_task_bytes': 24576}
+         'preview_task_bytes': 24576,
+         # Transport (simulation/coded_transport.py). The code actually sent is
+         # chosen per task from the spines that are usable at that moment:
+         # n = usable spines, k = n - parity, so every stripe survives the loss
+         # of `parity` spines. k and n above are the preview's.
+         'parity': None,              # default n - k above
+         'base_port': 47000,          # UDP port of the first spine's sub-flow
+         'adapt': True,               # drop quarantined / failed spines from the code
+         'task_timeout_s': 2.0,       # receiver: a task not decodable by then is lost
+         'grace_s': 0.25,             # receiver: wait for late fragments after a decode
+         'paths_refresh_s': 1.0,      # sender: how often it asks the controller
+         'report_interval_s': 1.0,
+         'flows': []}
     s.update(block)
-    for key in ('k', 'n', 'fragment_bytes', 'preview_task_bytes'):
+    for key in ('k', 'n', 'fragment_bytes', 'preview_task_bytes', 'base_port'):
         s[key] = int(s[key])
+    s['parity'] = s['n'] - s['k'] if s['parity'] is None else int(s['parity'])
+    for key in ('task_timeout_s', 'grace_s', 'paths_refresh_s', 'report_interval_s'):
+        s[key] = float(s[key])
     coding_matrix(s['k'], s['n'])                    # validates k, n
+    if s['parity'] < 0:
+        raise ValueError('coding.parity must be >= 0')
+    if not (1 <= s['fragment_bytes'] <= 0xFFFF):
+        raise ValueError('coding.fragment_bytes must be 1..65535')
+    if not (1024 <= s['base_port'] <= 65000):
+        raise ValueError('coding.base_port must be 1024..65000')
+    if s['task_timeout_s'] <= 0 or s['grace_s'] < 0 or s['paths_refresh_s'] <= 0:
+        raise ValueError('coding.task_timeout_s and paths_refresh_s must be > 0, grace_s >= 0')
+    s['flows'] = list(s['flows'] or [])
     return s
+
+
+def payload_for(task_id: int, length: int) -> bytes:
+    """The task body for `task_id`: a deterministic pseudo-random stream, so
+    the receiving end can check a decoded task byte for byte without a side
+    channel. (A real device would send its own data; the transport is the same.)"""
+    out = bytearray()
+    block = 0
+    while len(out) < length:
+        out += hashlib.sha256(b'ztsdn-task|%d|%d' % (task_id, block)).digest()
+        block += 1
+    return bytes(out[:length])
+
+
+def choose_code(usable: Sequence[str], parity: int) -> tuple:
+    """(k, n, paths) for one task over the spines that are usable now.
+
+    One fragment of every stripe per spine: n = len(usable), k = n - parity
+    (at least 1). Two spines left with parity 1 gives k=1, n=2 (every spine
+    carries the whole task, so either alone decodes it); one spine left gives
+    k=n=1, which is plain uncoded delivery and the caller should say so.
+    """
+    paths = list(usable)
+    if not paths:
+        raise ValueError('no usable path')
+    n = len(paths)
+    k = max(1, n - max(0, int(parity)))
+    return k, n, paths
 
 
 def assign_paths(fragments: Sequence[Fragment], paths: Sequence[str]) -> Dict[str, List[Fragment]]:
@@ -309,7 +361,7 @@ def preview(k: int, n: int, fragment_bytes: int, task_bytes: int,
     worst_case_ok = all(s['decoded'] for s in scenarios[1:])
     return {
         'source': 'codec run at controller start (simulation/coding.py); '
-                  'coded traffic is not live yet',
+                  'live coded traffic, when a flow runs, is reported separately',
         'k': k, 'n': n, 'fragment_bytes': fragment_bytes,
         'header_bytes': HEADER_BYTES, 'wire_overhead_bytes': WIRE_OVERHEAD,
         'task_bytes': task_bytes, 'task_sha256': digest[:16],

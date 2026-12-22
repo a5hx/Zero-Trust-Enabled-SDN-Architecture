@@ -77,6 +77,7 @@ _STICKY_KEYED = {
     'flood': 'client_ip',
     'client_throttled': 'client_ip',
     'ledger_rejected': 'node',
+    'coding_snapshot': None,
 }
 
 # Per-subscriber queue depth. At ~20 events/sec (12 IoT clients at 1Hz plus

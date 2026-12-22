@@ -68,6 +68,7 @@ from controller.te_state import TEState, te_settings
 from controller.path_selector import PathSelector
 from controller.probes import ETH_TYPE_PROBE, Prober
 from controller.hop_witness import HopWitness
+from controller.coding_state import CodingTelemetry, usable_paths
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +361,23 @@ def _coding_preview(cfg: Dict[str, Any], spines: Tuple[str, ...]) -> Dict[str, A
         result['enabled'] = bool(s['enabled'])
         _CODING_PREVIEW_CACHE[key] = result
     return _CODING_PREVIEW_CACHE[key]
+
+
+def _coding_graph_block(cfg: Dict[str, Any], fabric: Any) -> Dict[str, Any]:
+    """The `coding` block of the topology graph: the codec preview, plus (when
+    coded flows are configured) the transport's ground truth -- flows, hosts,
+    leaves, and the UDP port each spine's sub-flow uses."""
+    from simulation import coded_traffic
+    block = dict(_coding_preview(cfg, tuple(sp.name for sp in fabric.spines)))
+    if coded_traffic.active(cfg):
+        from simulation.coding import coding_settings
+        s = coding_settings(cfg)
+        ports = coded_traffic.spine_ports(cfg, fabric)
+        block['transport'] = {
+            'parity': s['parity'], 'adapt': s['adapt'], 'ports': ports,
+            'flows': [f.ground_truth(ports) for f in coded_traffic.parse_flows(cfg, fabric)],
+        }
+    return block
 
 
 def auditor_status_url(cfg: Dict[str, Any]) -> Optional[str]:
@@ -674,6 +692,22 @@ class TrustBalancerApp(app_manager.OSKenApp):
             logger.info("Traffic engineering ON: mode=%s, %d spines%s",
                         self.te_cfg['mode'], len(self.te.spines),
                         ', fast-failover groups' if self.te_cfg['fast_failover'] else '')
+        # Coded transport (simulation/coded_transport.py): the flows' telemetry
+        # and the usable-spine answer the senders ask for. Only when coded
+        # flows are configured; validated here so a bad config stops the
+        # controller at start, not mid-run.
+        self.coding: Optional[CodingTelemetry] = None
+        self._coding_adapt = True
+        from simulation import coded_traffic
+        if coded_traffic.active(cfg):
+            from simulation.coding import coding_settings
+            ports = coded_traffic.spine_ports(cfg, self.fabric)
+            self._coding_adapt = bool(coding_settings(cfg)['adapt'])
+            self.coding = CodingTelemetry(
+                [sp.name for sp in self.fabric.spines],
+                [f.ground_truth(ports) for f in coded_traffic.parse_flows(cfg, self.fabric)])
+            logger.info("Coded transport ON: %d flow(s), adaptive code %s",
+                        len(self.coding.flows), 'on' if self._coding_adapt else 'off')
         # Fabric port -> (spine, leaf), and which link ends have reported
         # down (a link is down while either end is), for PortStatus.
         self._fabric_ports: Dict[Tuple[int, int], Tuple[str, str]] = {}
@@ -1871,6 +1905,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             if self.prober is not None:
                 snap['probes'] = self.prober.stats()
             self.bus.publish('te_snapshot', **snap)
+            self._publish_coding()
 
     def _te_witness_step(self) -> None:
         """Close the hop-witness windows that have enough evidence, fold the
@@ -2220,6 +2255,38 @@ class TrustBalancerApp(app_manager.OSKenApp):
     # ------------------------------------------------------------------ #
     # Called by northbound_api.py                                         #
     # ------------------------------------------------------------------ #
+    def handle_coding_report(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /coding/report from a coded flow's sender or receiver."""
+        if self.coding is None:
+            return {'accepted': 0, 'error': 'no coded flows configured'}
+        return {'accepted': self.coding.on_report(body)}
+
+    def coding_paths(self, src_ip: str, dst_ip: str) -> Dict[str, Any]:
+        """GET /coding/paths: which spines a coded flow src -> dst may use now."""
+        names = [sp.name for sp in self.fabric.spines]
+        sl = self.te.leaf_of_ip(src_ip) if self.te is not None else None
+        dl = self.te.leaf_of_ip(dst_ip) if self.te is not None else None
+        paths = usable_paths(self.te, names, sl, dl, self._coding_adapt)
+        return {'paths': paths, 'usable': [p['spine'] for p in paths if p['usable']],
+                'adapt': self._coding_adapt}
+
+    def _publish_coding(self) -> None:
+        """Once per poll: close records that lost their other half, publish a
+        code change as its own event, and the snapshot the dashboard draws."""
+        if self.coding is None:
+            return
+        self.coding.tick()
+        for ch in self.coding.pop_events():
+            logger.warning("CODING %s: now k=%d n=%d over %s (%s)", ch['flow'], ch['k'],
+                           ch['n'], ','.join(ch['paths']), ch['reason'])
+            self.bus.publish('coding_code', **ch)
+        usable = {}
+        for name, gt in self.coding.flows.items():
+            usable[name] = usable_paths(
+                self.te, [sp.name for sp in self.fabric.spines],
+                gt['src_leaf'], gt['dst_leaf'], self._coding_adapt)
+        self.bus.publish('coding_snapshot', **self.coding.snapshot(usable))
+
     def handle_client_report(
         self, client_ip: str, vip_src_port: int, device_id: str,
         status: str, latency_ms: float,
@@ -2662,7 +2729,7 @@ class TrustBalancerApp(app_manager.OSKenApp):
             # Network coding, only when the config has a `coding:` block: the
             # real codec run on a task of the configured size, fragments
             # spread over the spines (simulation/coding.py preview()).
-            **({'coding': _coding_preview(self.cfg, tuple(sp.name for sp in fabric.spines))}
+            **({'coding': _coding_graph_block(self.cfg, fabric)}
                if (self.cfg.get('coding') or {}) else {}),
             # The read-only second controller (controller/auditor.py), only
             # when configured: where the dashboard polls its verdicts.

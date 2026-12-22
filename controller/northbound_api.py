@@ -169,7 +169,12 @@ def _make_handler(app: Any, state: TrustState):
                 return
 
             try:
-                if path == '/trust/score':
+                if path == '/coding/paths':
+                    # Which spines a coded flow may use now (simulation/
+                    # coded_flow.py asks before every task). Read-only.
+                    src, dst = qs.get('src', [''])[0], qs.get('dst', [''])[0]
+                    self._write_json(200, app.coding_paths(src, dst))
+                elif path == '/trust/score':
                     if node_id:
                         self._write_json(200, {node_id: state.trust_calc.get_score(node_id)})
                     else:
@@ -246,6 +251,11 @@ def _make_handler(app: Any, state: TrustState):
                     self._write_json(200, app.handle_offload_advisory())
                 elif path == '/report':
                     self._handle_report(body)
+                elif path == '/coding/report':
+                    # Telemetry from a coded flow's two ends. Unauthenticated
+                    # like /report, and like it harmless: dashboard only,
+                    # never trust, routing or the ledger.
+                    self._write_json(200, app.handle_coding_report(body))
                 elif path == '/register':
                     self._handle_register(body)
                 elif path == '/topology/links':

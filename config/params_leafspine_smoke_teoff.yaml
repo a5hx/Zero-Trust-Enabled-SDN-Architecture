@@ -49,10 +49,11 @@ te:
   fast_failover: false     # true: per-leaf OpenFlow fast-failover groups, so a dead
                            # uplink fails over in the switch before the controller reacts
 
-# Network coding (Module C). Only the codec exists so far: the controller runs
-# it once on a task of preview_task_bytes and the dashboard shows the real
-# sizes (task -> coded fragments -> per spine -> received -> decoded).
-# enabled: true (coded UDP transport) is not built yet; preflight refuses it.
+# Network coding (Module C). The controller always runs the codec once on a
+# task of preview_task_bytes and the dashboard shows the real sizes (task ->
+# coded fragments -> per spine -> received -> decoded). With enabled: true and
+# a flows: list, real coded UDP traffic runs too, one sub-flow per spine, and
+# the dashboard shows it live (see params_leafspine_coding_smoke.yaml).
 coding:
   enabled: false
   k: 2                       # data fragments per stripe

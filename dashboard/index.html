@@ -448,6 +448,31 @@
   .nc .fail { color: var(--bad); font-weight: 600; }
   .nc h3 { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px;
            font-weight: 500; margin: 14px 0 6px; }
+  /* live coded transport */
+  .ncl .flow { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; margin: 0 0 10px;
+               background: var(--panel-2); }
+  .ncl .flow h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; }
+  .ncl .chip { display: inline-block; border-radius: 999px; padding: 1px 9px; font-size: 11px;
+               border: 1px solid var(--border); margin-left: 6px; font-weight: 500; }
+  .ncl .chip.good { border-color: var(--good); color: var(--good); }
+  .ncl .chip.warn { border-color: var(--warn); color: var(--warn); }
+  .ncl .chip.bad { border-color: var(--bad); color: var(--bad); }
+  .ncl .kpis { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 8px; font-size: 11px;
+               color: var(--muted); }
+  .ncl .kpis b { color: var(--text); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .ncl table { width: 100%; font-size: 11px; }
+  .ncl td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .ncl .lossbar { display: inline-block; width: 70px; height: 7px; background: #21262d;
+                  border-radius: 2px; vertical-align: middle; margin-right: 6px; overflow: hidden; }
+  .ncl .lossbar i { display: block; height: 100%; background: var(--bad); }
+  .ncl .out { opacity: .55; }
+  .ncl .cells { display: flex; flex-wrap: wrap; gap: 2px; margin: 4px 0 2px; }
+  .ncl .cell { width: 8px; height: 14px; border-radius: 1px; background: var(--muted); }
+  .ncl .cell.d { background: var(--good); }
+  .ncl .cell.l { background: var(--bad); }
+  .ncl .cell.c { background: var(--warn); }
+  .ncl .cell.chg { margin-left: 4px; box-shadow: -3px 0 0 -1px var(--accent); }
+  .ncl .note { color: var(--muted); font-size: 10px; }
 
   /* Link across to the generated offline report. */
   a.pagelink {
@@ -498,9 +523,10 @@
     </div>
 
     <div class="panel" id="ncPanel" style="display:none">
-      <h2>Network coding — packet sizes
+      <h2>Network coding
         <span class="note" id="ncNote"></span>
       </h2>
+      <div class="body nc ncl" id="ncLive"></div>
       <div class="body nc" id="nc"></div>
     </div>
 
@@ -687,6 +713,7 @@ const S = {
   portBps: {},        // dpid -> {port -> total_bps}, for per-link fabric load
   connSpine: new Map(),// 'client_ip:port' -> spine the connection rides (`path` events)
   te: null,           // latest `te_snapshot` (per-spine / per-link fabric state)
+  coding: null,       // latest `coding_snapshot` (live coded flows, per-spine fragment loss)
   linkDown: new Set(),// 'spine|leaf' links reported down (`link_state`)
   spineDown: new Set(),// spines whose controller connection is gone
   selSpine: null,     // spine clicked on the map: its connections are highlighted
@@ -2028,6 +2055,11 @@ function log(ev) {
           + `loss ${(100 * ev.evidence.loss).toFixed(1)}% over ${ev.evidence.packets_in} pkts; `
           + `${ev.moved} connection(s) moved, ${ev.rules_changed} forwarding rule(s) re-pointed in ${ev.react_ms} ms`;
       break;
+    case 'coding_code':
+      desc = `coded flow <b>${esc(ev.flow)}</b> re-coded: k=${ev.from.k} n=${ev.from.n} → `
+           + `<b>k=${ev.k} n=${ev.n}</b> over ${ev.paths.map(esc).join(', ')} — ${esc(ev.reason)}`
+           + (ev.n === 1 ? ' — <span style="color:var(--bad)">uncoded: one spine left</span>' : '');
+      break;
     case 'switch_probation': desc = `spine <b>${esc(ev.spine)}</b> on probation — trial connections only (trust ${ev.trust.toFixed(2)})`; break;
     case 'switch_recovered': desc = ev.acted === false
         ? `spine <b>${esc(ev.spine)}</b> verdict cleared (observed only; trust ${ev.trust.toFixed(2)})`
@@ -2171,6 +2203,7 @@ function resetForTopology(graph, ts) {
   S.portBps = {};
   S.connSpine = new Map();
   S.te = null;
+  S.coding = null;
   S.linkDown = new Set();
   S.spineDown = new Set();
   S.selSpine = null;
@@ -2343,6 +2376,14 @@ function handle(ev) {
       S.te = ev;
       scheduleFabricRender();
       return;   // every poll: too frequent to log
+
+    case 'coding_snapshot':
+      S.coding = ev;
+      scheduleCodingRender();
+      return;   // every poll: too frequent to log
+    case 'coding_code':
+      scheduleCodingRender();
+      break;    // a code change is worth a log line
 
     // Per-hop witness. Clean verdicts arrive every window per spine: they
     // update nothing on screen (the snapshot carries trust) and are not logged.
@@ -4042,13 +4083,109 @@ function pathScoreHtml(te) {
 let NC_SCEN = 0;
 function ncSet(i) { NC_SCEN = i; renderCoding(); }
 
+let _codingTimer = null;
+function scheduleCodingRender() {
+  if (_codingTimer !== null) return;
+  _codingTimer = setTimeout(() => { _codingTimer = null; renderCodingLive(); }, 500);
+}
+
+// Live coded transport: what the sender put on each spine, what the receiver
+// got, which tasks decoded -- reported by simulation/coded_flow.py through the
+// controller (controller/coding_state.py), once a poll. Nothing here is
+// computed from the preview below it.
+function renderCodingLive() {
+  const el = document.getElementById('ncLive');
+  const c = S.topo && S.topo.coding;
+  const tr = c && c.transport;
+  if (!el) return;
+  if (!tr) { el.innerHTML = ''; return; }
+  const snap = S.coding;
+  if (!snap) {
+    el.innerHTML = `<div class="empty">coded transport configured (${tr.flows.length} flow${tr.flows.length === 1 ? '' : 's'},
+      ${Object.keys(tr.ports).length} spine sub-flows) — waiting for the first report from the sender and receiver…</div>`;
+    return;
+  }
+  const pathBy = {};
+  snap.paths.forEach(p => pathBy[p.spine] = p);
+  const num = v => (v === null || v === undefined) ? '—' : Number(v).toLocaleString();
+  const pct = v => v === null || v === undefined ? '—' : (100 * v).toFixed(1) + '%';
+  const rel = at => (typeof S.t0 === 'number' && typeof at === 'number') ? `t+${Math.max(0, Math.round(at - S.t0))}s` : '';
+
+  const flowHtml = snap.flows.map(f => {
+    const code = f.code;
+    let chip = '<span class="chip">no task yet</span>';
+    if (code) {
+      chip = code.coded
+        ? `<span class="chip good">k=${code.k}, n=${code.n} — survives losing ${code.tolerates} spine${code.tolerates === 1 ? '' : 's'}</span>`
+        : (code.n === 1
+          ? '<span class="chip bad">k=1, n=1 — UNCODED: one spine left, a lost fragment is a lost task</span>'
+          : `<span class="chip warn">k=${code.k}, n=${code.n} — no parity: any lost fragment loses the task</span>`);
+    }
+    const stale = f.last_task_age_s !== null && f.last_task_age_s > 5
+      ? ` <span class="chip warn">sender silent for ${Math.round(f.last_task_age_s)}s</span>` : '';
+    const inCode = new Set(code ? code.paths : []);
+    const usable = {};
+    (f.usable || []).forEach(u => usable[u.spine] = u);
+    const rows = Object.keys(tr.ports).map(sp => {
+      const p = pathBy[sp] || {};
+      const u = usable[sp];
+      const out = code && !inCode.has(sp);
+      const state = out
+        ? `<span class="fail">out of the code</span>${u && u.reason ? ' — ' + esc(u.reason) : ''}`
+        : (u && !u.usable ? `<span class="fail">${esc(u.reason)}</span>` : '<span class="ok">in the code</span>');
+      const loss = p.loss;
+      return `<tr class="${out ? 'out' : ''}"><td><b>${esc(sp)}</b></td><td>${state}</td>
+        <td class="num">${num(p.sent)}</td><td class="num">${num(p.received)}</td>
+        <td><span class="lossbar"><i style="width:${loss ? Math.min(100, 100 * loss).toFixed(0) : 0}%"></i></span>${pct(loss)}</td>
+        <td class="num">${p.bad ? `<span class="fail">${num(p.bad)}</span>` : '0'}</td></tr>`;
+    }).join('');
+    const mine = snap.recent.filter(r => r.f === f.flow);
+    let prev = null;
+    const cells = mine.map(r => {
+      const key = r.k + '/' + r.n;
+      const chg = prev !== null && prev !== key ? ' chg' : '';
+      prev = key;
+      return `<span class="cell ${r.s}${chg}" title="task ${r.t}: ${r.s === 'd' ? 'decoded' : r.s === 'c' ? 'decoded but not intact' : 'lost'}, k=${r.k} n=${r.n}"></span>`;
+    }).join('');
+    const codes = Object.keys(f.by_code).sort().map(k => {
+      const v = f.by_code[k];
+      return `<tr><td>k/n = ${esc(k)}</td><td class="num">${num(v.tasks)}</td><td class="num">${num(v.decoded)}</td>
+        <td class="num">${pct(v.tasks ? v.decoded / v.tasks : null)}</td></tr>`;
+    }).join('');
+    const changes = snap.changes.filter(ch => ch.flow === f.flow).slice(-4).map(ch =>
+      `<div class="note">${rel(ch.at)} — k=${ch.from.k} n=${ch.from.n} → <b>k=${ch.k} n=${ch.n}</b>: ${esc(ch.reason)}</div>`).join('');
+    return `<div class="flow">
+      <h4>${esc(f.flow)} · ${esc(f.src)} → ${esc(f.dst)} <span class="note">(${esc(f.src_leaf)} → ${esc(f.dst_leaf)}, ${num(f.task_bytes)} B every ${f.interval_s} s)</span>${chip}${stale}</h4>
+      <div class="kpis">
+        <span>tasks <b>${num(f.tasks)}</b></span>
+        <span>decoded <b>${num(f.decoded)}</b></span>
+        <span>lost <b class="${f.lost ? 'fail' : ''}">${num(f.lost)}</b></span>
+        <span>last ${snap.window_s} s <b>${pct(f.success)}</b></span>
+        <span title="decoded although some fragment never arrived or failed its tag: the parity at work">rescued by parity <b>${num(f.rescued)}</b></span>
+        <span>assembly p50 / p95 <b>${f.assembly_ms_p50 === null ? '—' : f.assembly_ms_p50 + ' / ' + f.assembly_ms_p95} ms</b></span>
+        ${f.corrupt ? `<span class="fail">decoded but not intact <b>${f.corrupt}</b></span>` : ''}
+      </div>
+      <table><tr><th>spine</th><th>this flow</th><th>fragments sent</th><th>received</th><th>loss</th><th>bad tags</th></tr>${rows}</table>
+      <div class="note" style="margin-top:6px">last ${mine.length} tasks — green decoded, red lost, a gap and blue edge where the code changed</div>
+      <div class="cells">${cells}</div>
+      ${codes ? `<table style="margin-top:6px"><tr><th>code</th><th>tasks</th><th>decoded</th><th>success</th></tr>${codes}</table>` : ''}
+      ${changes}
+    </div>`;
+  }).join('');
+  el.innerHTML = `<h3 style="margin-top:0">Live coded transport</h3>${flowHtml}
+    <div class="note">Loss = fragments the sender put on a spine minus the ones that arrived with a good tag, per task, over the last ${snap.window_s} s. A spine is dropped from the code when the controller blames or loses it; the sender asks before every task.</div>
+    <h3>Codec preview — one task, really encoded and decoded at controller start</h3>`;
+}
+
 function renderCoding() {
   const c = S.topo && S.topo.coding;
   const panel = document.getElementById('ncPanel');
   if (!c) { if (panel) panel.style.display = 'none'; return; }
   panel.style.display = '';
-  document.getElementById('ncNote').textContent =
-    c.enabled ? '— coded transport enabled' : '— real codec output; coded traffic is not live yet';
+  document.getElementById('ncNote').textContent = c.transport
+    ? '— live coded UDP transport, one sub-flow per spine'
+    : '— codec preview only; no coded flow is running';
+  renderCodingLive();
   const sc = c.scenarios[Math.min(NC_SCEN, c.scenarios.length - 1)];
   const lost = sc.lost_path;
   const B = v => v.toLocaleString() + ' B';

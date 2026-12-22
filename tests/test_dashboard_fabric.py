@@ -275,3 +275,111 @@ def test_pathscore_breakdown_shows_every_parameter_for_the_latest_decision():
         assert k in te, k
     for k in ('distance', 'hop'):
         assert k not in te.split('PathScore')[1].lower(), k
+
+
+# ------------------------------------------- coded transport (live) -- #
+def _coding_page():
+    cfg = yaml.safe_load(open('config/params_leafspine_coding_smoke.yaml'))
+    g = _graph(cfg)
+    return g, _page(g)
+
+
+def _telemetry(**spine_recv):
+    """A snapshot built by the real CodingTelemetry from a few joined reports."""
+    from controller.coding_state import CodingTelemetry
+    g = _coding_page()[0]
+    gt = g['coding']['transport']['flows']
+    t = CodingTelemetry(['s0', 's5', 's6'], gt)
+    return t, g
+
+
+def _feed(t, ids, k=2, n=3, paths=('s0', 's5', 's6'), recv=None, status='decoded'):
+    sent = {p: {'fragments': 11, 'wire_bytes': 14080} for p in paths}
+    for i in ids:
+        t.on_report({'flow': 'f0', 'role': 'tx', 'tasks': [
+            {'task': i, 'k': k, 'n': n, 'paths': list(paths), 'sent': sent,
+             'stripes': 11, 'task_bytes': 24576, 'coded': n > k}]})
+        t.on_report({'flow': 'f0', 'role': 'rx', 'tasks': [
+            {'task': i, 'k': k, 'n': n, 'status': status, 'intact': status == 'decoded',
+             'assembly_ms': 4.2 if status == 'decoded' else None, 'task_bytes': 24576,
+             'received': recv or {p: 11 for p in paths}, 'bad': {}, 'dup': {}}]})
+
+
+def test_live_section_waits_for_the_first_report_then_draws_the_flow():
+    t, g = _telemetry()
+    ctx = _page(g)
+    assert 'waiting for the first report' in ctx.eval("document.getElementById('ncLive').innerHTML")
+    assert 'live coded UDP transport' in ctx.eval("document.getElementById('ncNote').textContent")
+    _feed(t, range(1, 6))
+    ctx.eval('handle(' + json.dumps({'type': 'coding_snapshot', 'ts': 5, **t.snapshot()}) + ')')
+    ctx.eval('renderCodingLive()')
+    html = ctx.eval("document.getElementById('ncLive').innerHTML")
+    assert 'f0 · iot1 → srv3' in html and 'k=2, n=3 — survives losing 1 spine' in html
+    for sp in ('s0', 's5', 's6'):
+        assert f'<b>{sp}</b>' in html
+    assert html.count('class="cell d"') == 5 and 'class="cell l"' not in html
+    assert 'in the code' in html and 'out of the code' not in html
+
+
+def test_a_spine_that_drops_everything_shows_its_loss_and_the_parity_rescue():
+    t, g = _telemetry()
+    _feed(t, range(1, 9), recv={'s0': 11, 's5': 0, 's6': 11})
+    ctx = _page(g)
+    ctx.eval('handle(' + json.dumps({'type': 'coding_snapshot', 'ts': 5, **t.snapshot()}) + ')')
+    ctx.eval('renderCodingLive()')
+    html = ctx.eval("document.getElementById('ncLive').innerHTML")
+    assert '100.0%' in html and 'rescued by parity <b>8</b>' in html
+    assert 'lost <b class="">0</b>' in html
+
+
+def test_quarantine_drops_the_spine_from_the_code_and_the_panel_says_so():
+    t, g = _telemetry()
+    _feed(t, range(1, 4))
+    _feed(t, range(4, 8), k=1, n=2, paths=('s0', 's6'))
+    snap = t.snapshot({'f0': [{'spine': 's0', 'usable': True, 'reason': None},
+                              {'spine': 's5', 'usable': False, 'reason': 'quarantined'},
+                              {'spine': 's6', 'usable': True, 'reason': None}]})
+    ctx = _page(g)
+    ctx.eval('handle(' + json.dumps({'type': 'coding_snapshot', 'ts': 9, **snap}) + ')')
+    ctx.eval('renderCodingLive()')
+    html = ctx.eval("document.getElementById('ncLive').innerHTML")
+    assert 'k=1, n=2' in html and 'out of the code</span> — quarantined' in html
+    assert 'class="cell d chg"' in html                       # the strip marks where the code changed
+    assert 'k/n = 1/2' in html and 'k/n = 2/3' in html
+    assert 'k=2 n=3 → <b>k=1 n=2</b>: s5 no longer usable' in html
+
+
+def test_one_spine_left_is_called_uncoded_and_lost_tasks_are_red():
+    t, g = _telemetry()
+    _feed(t, range(1, 4), k=1, n=1, paths=('s0',), status='lost', recv={'s0': 2})
+    ctx = _page(g)
+    ctx.eval('handle(' + json.dumps({'type': 'coding_snapshot', 'ts': 9, **t.snapshot()}) + ')')
+    ctx.eval('renderCodingLive()')
+    html = ctx.eval("document.getElementById('ncLive').innerHTML")
+    assert 'UNCODED' in html and html.count('class="cell l"') == 3
+
+
+def test_a_code_change_event_is_logged_and_a_new_topology_clears_the_live_state():
+    t, g = _telemetry()
+    _feed(t, [1])
+    _feed(t, [2], k=1, n=2, paths=('s0', 's6'))
+    (ch,) = t.pop_events()
+    ctx = _page(g)
+    ctx.eval('handle(' + json.dumps({'type': 'coding_snapshot', 'ts': 5, **t.snapshot()}) + ')')
+    ctx.eval("var __logged = []; document.getElementById('alerts').prepend = "
+             "function(d){ __logged.push(d.innerHTML); };")
+    ctx.eval('handle(' + json.dumps({'type': 'coding_code', 'ts': 6, **ch}) + ')')
+    logged = json.loads(ctx.eval('JSON.stringify(__logged)'))
+    assert len(logged) == 1 and 're-coded' in logged[0] and 'k=1 n=2' in logged[0]
+    assert 's5 no longer usable' in logged[0]                 # an alert, not routine noise
+    assert ctx.eval('S.coding !== null') is True
+    ctx.eval('resetForTopology(' + json.dumps(g) + ', 10);')
+    assert ctx.eval('S.coding === null') is True
+    assert 'waiting for the first report' in ctx.eval("document.getElementById('ncLive').innerHTML")
+
+
+def test_no_transport_means_no_live_section_only_the_preview():
+    ctx = _page(_graph(_smoke()))
+    assert ctx.eval("document.getElementById('ncLive').innerHTML") == ''
+    assert 'codec preview only' in ctx.eval("document.getElementById('ncNote').textContent")
+    assert ctx.eval("document.getElementById('ncPanel').style.display") == ''
